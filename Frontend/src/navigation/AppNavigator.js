@@ -74,7 +74,7 @@ export default function AppNavigator() {
             <Stack.Screen name="ChangePassword" component={ChangePasswordScreen} options={{ headerShown: false }} />
             <Stack.Screen name="ServerProfile" component={ServerProfileScreen} options={{ headerShown: false }} />
             {/* Màn hình Chat */}
-            <Stack.Screen name="Chat" component={ChatScreen} options={{ title: 'Chat' }} />
+            <Stack.Screen name="Chat" component={ChatScreen} options={{ headerShown: false }} />
             <Stack.Screen name="EditProfile" component={EditProfileScreen} options={{ headerShown: false }} />
             <Stack.Screen name="AddServerOptions" component={AddServerOptionsScreen} options={{ headerShown: false }} />
             <Stack.Screen name="JoinServer" component={JoinServerScreen} options={{ headerShown: false }} />

@@ -35,7 +35,7 @@ const FriendItem = ({ friend, onPress, onOptionPress }) => (
                 {friend.status === 'ONLINE' ? 'Online' : 'Offline'}
             </Text>
         </View>
-        <TouchableOpacity style={styles.moreBtn} onPress={() => onOptionPress(friend)}>
+        <TouchableOpacity style={styles.moreBtn} onPress={() => onOptionPress(friend)} accessibilityRole="button" accessibilityLabel={`Tùy chọn bạn bè ${friend.username || 'Không tên'}`}>
             <Ionicons name="ellipsis-vertical" size={20} color="#b9bbbe" />
         </TouchableOpacity>
     </TouchableOpacity>
@@ -82,7 +82,7 @@ const ServerInviteItem = ({ invite, onRespond }) => (
         </View>
     </View>
 );
-export default function FriendList({ navigation }) {
+export default function FriendList({ navigation, onDataChange, onOpenChat, embedded = false }) {
     const [currentUser, setCurrentUser] = useState(null);
     const [friends, setFriends] = useState([]);
     const presenceUpdates = useRef(new Map());
@@ -112,6 +112,14 @@ export default function FriendList({ navigation }) {
     const [searchQuery, setSearchQuery] = useState('');
 
     const [serverInvites, setServerInvites] = useState([]);
+    // Cột DM dùng lại dữ liệu và cập nhật trạng thái của danh sách bạn bè hiện có.
+    useEffect(() => {
+        onDataChange?.({
+            friends,
+            pendingCount: pendingRequests.length + serverInvites.length,
+            isLoading: isLoading || !currentUser,
+        });
+    }, [friends, pendingRequests.length, serverInvites.length, isLoading, currentUser, onDataChange]);
     const loadCurrentUser = async () => {
         try {
             const id = await AsyncStorage.getItem('userId');
@@ -184,6 +192,11 @@ export default function FriendList({ navigation }) {
 
     const handleChat = (friend) => {
         if (!currentUser) return;
+        // Trên màn hình rộng, MainLayout quản lý việc mở cuộc trò chuyện.
+        if (onOpenChat) {
+            onOpenChat(friend);
+            return;
+        }
         navigation.navigate('Chat', {
             myId: currentUser.id, friendId: friend.id, friendUsername: friend.username, friendAvatarUrl: friend.avatarUrl
         });
@@ -288,11 +301,11 @@ export default function FriendList({ navigation }) {
         friend.username?.toLowerCase().includes(searchQuery.toLowerCase())
     );
     return (
-        <View style={styles.container}>
-            <View style={styles.header}>
+        <View style={[styles.container, embedded && styles.embeddedContainer]}>
+            <View style={[styles.header, embedded && styles.embeddedHeader]}>
                 <Text style={styles.headerTitle}>Bạn bè</Text>
                 <View style={{ flexDirection: 'row' }}>
-                    <TouchableOpacity style={styles.iconButton} onPress={() => setRequestsModalVisible(true)}>
+                    <TouchableOpacity style={styles.iconButton} onPress={() => setRequestsModalVisible(true)} accessibilityRole="button" accessibilityLabel={`Quản lý lời mời, ${badgeCount} lời mời đang chờ`}>
                         <View>
                             <Ionicons name="notifications" size={24} color="#dcddde" />
                             {/* 👇 Sửa điều kiện ở đây từ pendingRequests.length thành badgeCount */}
@@ -303,7 +316,7 @@ export default function FriendList({ navigation }) {
                             )}
                         </View>
                     </TouchableOpacity>
-                    <TouchableOpacity style={styles.iconButton} onPress={() => navigation.navigate('AddFriend')}>
+                    <TouchableOpacity style={styles.iconButton} onPress={() => navigation.navigate('AddFriend')} accessibilityRole="button" accessibilityLabel="Thêm bạn bè từ danh sách">
                         <Ionicons name="person-add" size={24} color="#dcddde" />
                     </TouchableOpacity>
                 </View>
@@ -472,6 +485,8 @@ export default function FriendList({ navigation }) {
 
 const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#202124' },
+    embeddedContainer: { minHeight: 0, backgroundColor: '#36393f' },
+    embeddedHeader: { minHeight: 60, backgroundColor: '#36393f', borderBottomColor: '#202225' },
     header: { minHeight: 54, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, borderBottomWidth: 1, borderBottomColor: '#151619', backgroundColor: '#202124' },
     headerTitle: { color: 'white', fontSize: 16, fontWeight: 'bold' },
     iconButton: { padding: 5, marginLeft: 10 },

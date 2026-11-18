@@ -4,6 +4,7 @@ import {
     Alert,
     AppState,
     DeviceEventEmitter,
+    FlatList,
     Image,
     Modal,
     ScrollView,
@@ -11,6 +12,7 @@ import {
     Text,
     TextInput,
     TouchableOpacity,
+    useWindowDimensions,
     View
 } from 'react-native';
 // 👇 Dùng thư viện chuẩn
@@ -26,12 +28,19 @@ import { Stomp } from 'stompjs/lib/stomp';
 import Avatar from '../components/Avatar';
 import { useVoiceSession } from '../components/VoiceSessionHost';
 import FriendList from '../components/FriendList';
+import { ChatContent } from './ChatScreen';
 import UserService from '../services/UserService';
 import { BASE_URL, BASE_URL_IMG, SOCKET_URL, } from '../utils/constants';
 
 const API_URL = BASE_URL;
 export default function MainLayout({ navigation, route }) {
     const voice = useVoiceSession();
+    const { width } = useWindowDimensions();
+    const isWideLayout = width >= 900;
+    const [directMessageTab, setDirectMessageTab] = useState('friends');
+    const [selectedDirectMessage, setSelectedDirectMessage] = useState(null);
+    const [directMessageSearch, setDirectMessageSearch] = useState('');
+    const [directMessageData, setDirectMessageData] = useState({ friends: [], pendingCount: 0, isLoading: true });
     const [servers, setServers] = useState([]);
     const [selectedServer, setSelectedServer] = useState(null);
     const [channels, setChannels] = useState([]);
@@ -642,6 +651,36 @@ export default function MainLayout({ navigation, route }) {
     };
     const textChannels = channels.filter(c => c.type === 'TEXT');
     const voiceChannels = channels.filter(c => c.type === 'VOICE');
+    const filteredDirectMessages = directMessageData.friends.filter(friend =>
+        (friend.username || '').toLocaleLowerCase('vi').includes(directMessageSearch.trim().toLocaleLowerCase('vi'))
+    );
+    const activeDirectMessage = directMessageData.friends.find(friend =>
+        String(friend.id) === String(selectedDirectMessage?.id)
+    ) || selectedDirectMessage;
+
+    // Mở tab Bạn bè ngay trong khu vực chính, không thêm màn hình điều hướng.
+    const handleShowFriends = () => {
+        setSelectedServer(null);
+        setDirectMessageTab('friends');
+        setSelectedDirectMessage(null);
+    };
+
+    // Màn hình rộng mở chat tại chỗ; điện thoại giữ điều hướng hiện có.
+    const handleOpenDirectMessage = (friend) => {
+        if (!currentUser) return;
+        if (isWideLayout) {
+            setSelectedServer(null);
+            setSelectedDirectMessage(friend);
+            setDirectMessageTab('chat');
+            return;
+        }
+        navigation.navigate('Chat', {
+            myId: currentUser.id,
+            friendId: friend.id,
+            friendUsername: friend.username,
+            friendAvatarUrl: friend.avatarUrl,
+        });
+    };
 
     if (isLoading || !currentUser) {
         return (
@@ -670,7 +709,7 @@ export default function MainLayout({ navigation, route }) {
                 {/* --- SIDEBAR TRÁI --- */}
                 <View style={styles.sidebar}>
                     <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ alignItems: 'center' }}>
-                        <TouchableOpacity onPress={() => setSelectedServer(null)} style={[styles.serverBtn, selectedServer === null && styles.selectedServerBtn]}>
+                        <TouchableOpacity onPress={handleShowFriends} style={[styles.serverBtn, selectedServer === null && styles.selectedServerBtn]}>
                             <Avatar name="Direct" size={48} style={{ backgroundColor: '#36393f' }} />
                         </TouchableOpacity>
                         <View style={styles.divider} />
@@ -703,6 +742,60 @@ export default function MainLayout({ navigation, route }) {
                         </TouchableOpacity>
                     </View>
                 </View>
+
+                {/* Cột DM chỉ xuất hiện khi chọn D trên màn hình rộng. */}
+                {isWideLayout && !selectedServer && (
+                    <View style={styles.directMessageSidebar}>
+                        <View style={styles.directMessageSearchArea}>
+                            <View style={styles.directMessageSearchBox}>
+                                <TextInput
+                                    style={styles.directMessageSearchInput}
+                                    placeholder="Tìm hoặc bắt đầu cuộc trò chuyện"
+                                    placeholderTextColor="#8e9297"
+                                    accessibilityLabel="Tìm hoặc bắt đầu cuộc trò chuyện"
+                                    value={directMessageSearch}
+                                    onChangeText={setDirectMessageSearch}
+                                    autoCapitalize="none"
+                                    autoCorrect={false}
+                                />
+                                {!!directMessageSearch && (
+                                    <TouchableOpacity onPress={() => setDirectMessageSearch('')} style={styles.directMessageClearSearch} accessibilityRole="button" accessibilityLabel="Xóa tìm kiếm cuộc trò chuyện">
+                                        <Ionicons name="close" size={16} color="#b9bbbe" />
+                                    </TouchableOpacity>
+                                )}
+                            </View>
+                        </View>
+                        <TouchableOpacity style={[styles.directMessageFriendsTab, directMessageTab === 'friends' && styles.directMessageFriendsTabActive]} accessibilityRole="tab" accessibilityState={{ selected: directMessageTab === 'friends' }} accessibilityLabel={`Bạn bè, ${directMessageData.pendingCount} lời mời đang chờ`} onPress={handleShowFriends}>
+                            <Ionicons name="people" size={22} color="#dcddde" />
+                            <Text style={styles.directMessageFriendsText}>Bạn bè</Text>
+                            {directMessageData.pendingCount > 0 && <View style={styles.directMessageBadge}><Text style={styles.directMessageBadgeText}>{directMessageData.pendingCount}</Text></View>}
+                        </TouchableOpacity>
+                        <View style={styles.directMessageHeading}>
+                            <Text style={styles.directMessageHeadingText}>TIN NHẮN TRỰC TIẾP</Text>
+                            <TouchableOpacity onPress={() => navigation.navigate('AddFriend')} style={styles.directMessageAddButton} accessibilityRole="button" accessibilityLabel="Thêm bạn bè">
+                                <Ionicons name="add" size={19} color="#b9bbbe" />
+                            </TouchableOpacity>
+                        </View>
+                        <FlatList
+                            style={styles.directMessageList}
+                            data={filteredDirectMessages}
+                            keyExtractor={friend => String(friend.id)}
+                            keyboardShouldPersistTaps="handled"
+                            renderItem={({ item: friend }) => (
+                                <TouchableOpacity style={[styles.directMessageRow, directMessageTab === 'chat' && String(selectedDirectMessage?.id) === String(friend.id) && styles.directMessageRowActive]} onPress={() => handleOpenDirectMessage(friend)} accessibilityRole="button" accessibilityState={{ selected: directMessageTab === 'chat' && String(selectedDirectMessage?.id) === String(friend.id) }} accessibilityLabel={`${friend.username || 'Không tên'}, ${friend.status === 'ONLINE' ? 'Trực tuyến' : 'Ngoại tuyến'}`}>
+                                    <View style={styles.directMessageAvatar}>
+                                        <Avatar uri={friend.avatarUrl} name={friend.username} size={32} />
+                                        <View style={[styles.directMessageStatus, { backgroundColor: friend.status === 'ONLINE' ? '#3ba55d' : '#72767d' }]} />
+                                    </View>
+                                    <Text style={styles.directMessageName} numberOfLines={1}>{friend.username || 'Không tên'}</Text>
+                                </TouchableOpacity>
+                            )}
+                            ListEmptyComponent={directMessageData.isLoading
+                                ? <ActivityIndicator style={styles.directMessageLoading} size="small" color="#5865F2" accessibilityLabel="Đang tải danh sách bạn bè" />
+                                : <Text style={styles.directMessageEmpty}>{directMessageSearch.trim() ? 'Không tìm thấy bạn bè.' : 'Chưa có bạn bè nào.'}</Text>}
+                        />
+                    </View>
+                )}
 
                 {/* --- CONTENT PHẢI --- */}
                 <View style={styles.contentArea}>
@@ -795,7 +888,32 @@ export default function MainLayout({ navigation, route }) {
                             </ScrollView>
                         </View>
                     ) : (
-                        <FriendList navigation={navigation} />
+                        <>
+                        <View nativeID="friends-panel" accessibilityLabel="Khu vực Bạn bè" style={[styles.friendsPanel, isWideLayout && directMessageTab !== 'friends' && styles.hiddenPanel]}>
+                            <FriendList
+                                navigation={navigation}
+                                embedded={isWideLayout}
+                                onDataChange={isWideLayout ? setDirectMessageData : undefined}
+                                onOpenChat={isWideLayout ? handleOpenDirectMessage : undefined}
+                            />
+                        </View>
+                        {isWideLayout && directMessageTab === 'chat' && activeDirectMessage && (
+                            <ChatContent
+                                key={`private:${currentUser.id}:${activeDirectMessage.id}`}
+                                embedded
+                                navigation={navigation}
+                                friendStatus={activeDirectMessage.status}
+                                route={{ params: {
+                                    myId: currentUser.id,
+                                    myUsername: currentUser.username,
+                                    myAvatarUrl: currentUser.avatarUrl,
+                                    friendId: activeDirectMessage.id,
+                                    friendUsername: activeDirectMessage.username,
+                                    friendAvatarUrl: activeDirectMessage.avatarUrl,
+                                } }}
+                            />
+                        )}
+                        </>
                     )}
                 </View>
             </View>
@@ -926,6 +1044,31 @@ export default function MainLayout({ navigation, route }) {
 
 const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#202124' },
+
+    // Cột tin nhắn trực tiếp trên màn hình từ 900px.
+    directMessageSidebar: { width: 240, flexShrink: 0, minHeight: 0, backgroundColor: '#2f3136', borderRightWidth: 1, borderRightColor: '#202225' },
+    directMessageSearchArea: { minHeight: 60, paddingHorizontal: 10, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#202225', justifyContent: 'center' },
+    directMessageSearchBox: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#202225', borderRadius: 4, paddingHorizontal: 8, minHeight: 34 },
+    directMessageSearchInput: { flex: 1, minWidth: 0, color: '#dcddde', fontSize: 11, paddingVertical: 8 },
+    directMessageClearSearch: { width: 24, minHeight: 32, alignItems: 'center', justifyContent: 'center' },
+    directMessageFriendsTab: { flexDirection: 'row', alignItems: 'center', gap: 12, marginHorizontal: 8, marginTop: 12, minHeight: 44, paddingHorizontal: 12, borderRadius: 4 },
+    directMessageFriendsTabActive: { backgroundColor: '#393c43' },
+    directMessageFriendsText: { flex: 1, color: '#fff', fontSize: 15, fontWeight: '600' },
+    directMessageBadge: { minWidth: 20, height: 20, borderRadius: 10, backgroundColor: '#ed4245', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5 },
+    directMessageBadgeText: { color: '#fff', fontSize: 11, fontWeight: 'bold' },
+    directMessageHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 16, paddingRight: 8, marginTop: 14, minHeight: 40 },
+    directMessageHeadingText: { color: '#8e9297', fontSize: 11, fontWeight: 'bold' },
+    directMessageAddButton: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
+    directMessageList: { flex: 1, minHeight: 0 },
+    directMessageRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 8, paddingHorizontal: 8, paddingVertical: 8, minHeight: 48, borderRadius: 4 },
+    directMessageRowActive: { backgroundColor: '#393c43' },
+    directMessageAvatar: { width: 32, height: 32, position: 'relative' },
+    directMessageStatus: { position: 'absolute', width: 12, height: 12, borderRadius: 6, borderWidth: 2, borderColor: '#2f3136', right: -1, bottom: -1 },
+    directMessageName: { flex: 1, minWidth: 0, color: '#dcddde', fontSize: 14 },
+    directMessageEmpty: { color: '#8e9297', fontSize: 12, lineHeight: 18, paddingHorizontal: 16, paddingVertical: 16 },
+    directMessageLoading: { marginTop: 20 },
+    friendsPanel: { flex: 1, minHeight: 0 },
+    hiddenPanel: { display: 'none' },
 
     // Sidebar
     sidebar: { width: 72, backgroundColor: '#1c1d20', alignItems: 'center', paddingTop: 10, justifyContent: 'space-between', paddingBottom: 10 },
