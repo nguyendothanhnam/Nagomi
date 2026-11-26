@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { isRunningInExpoGo } from 'expo';
 import * as DocumentPicker from 'expo-document-picker';
@@ -17,6 +18,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import Avatar from '../components/Avatar';
+import { playVoiceSound } from '../utils/voiceSounds';
 import UserService from '../services/UserService';
 import { BASE_URL_IMG, SOCKET_URL } from '../utils/constants';
 
@@ -90,11 +92,18 @@ function NativeChannelVideo({ streamURL, mirror = false, objectFit = 'cover', de
 }
 
 export default function VoiceChannelScreen({ route, navigation, onLeave }) {
+    return <VoiceChannelContent route={route} navigation={navigation} onLeave={onLeave} />;
+}
+
+// Dùng chung phòng thoại cho màn hình riêng và khu vực chính của máy chủ.
+export function VoiceChannelContent({ route, navigation, onLeave, embedded = false, onToggleMembers, membersVisible = false }) {
     const { channelId, channelName, currentUser } = route.params;
     const { width } = useWindowDimensions();
     const [musicPanelVisible, setMusicPanelVisible] = useState(false);
     const [voiceStageLayout, setVoiceStageLayout] = useState({ width: 0, height: 0 });
     const [members, setMembers] = useState([]);
+    const previousRoster = useRef(null);
+    const hasJoinedVoice = useRef(false);
     // Một người dùng một ô; nhiều người dùng hai cột.
     const participantColumns = isPreview || members.length <= 1 ? 1 : 2;
     const participantTileWidth = Math.max(0, (Math.min(voiceStageLayout.width || width, 1100) - 24) / participantColumns - 12);
@@ -214,7 +223,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
             setConnectionStatus('PREVIEW');
             return () => { isMounted.current = false; stopped.current = true; };
         }
-        const voiceSession = { channelId: String(channelId), userId: String(currentUser.id), serverId: route.params.serverId, params: route.params, leave: () => leaveChannel() };
+        const voiceSession = { channelId: String(channelId), userId: String(currentUser.id), serverId: route.params.serverId, params: route.params, leave: options => leaveChannel(options) };
         global.activeVoiceSession = voiceSession;
         global.inVoiceChannel = true;
         console.log("Đã vào kênh thoại:", channelName);
@@ -222,7 +231,10 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
         voiceAudioReady.current = setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true, shouldPlayInBackground: true, interruptionMode: Platform.OS === 'android' ? 'mixWithOthers' : 'duckOthers' }).catch(error => {
             console.warn('[Nhạc] Cấu hình âm thanh:', error.message);
         });
-        loadChannelMusic();
+        loadChannelMusic().catch(error => {
+            if (isMounted.current && !stopped.current) setMusicError('Không thể tải danh sách nhạc.');
+            console.warn('[Nhạc] Tải danh sách:', error.message);
+        });
         startVoiceSession(mountVersion);
 
         return () => {
@@ -303,8 +315,8 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
 
     // --- 2. CẤU HÌNH HỆ THỐNG VÀ SOCKET ---
     useEffect(() => {
-        navigation.setOptions({ title: `Kênh: ${channelName}`, headerShown: false });
-    }, [navigation, channelName]);
+        if (!embedded) navigation.setOptions({ title: `Kênh: ${channelName}`, headerShown: false });
+    }, [navigation, channelName, embedded]);
 
     const startVoiceSession = async (mountVersion) => {
         try {
@@ -339,7 +351,18 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
             screenShareRevision.current = 0;
             setConnectionStatus('CONNECTED');
             client.subscribe(`/topic/voice.members.${channelId}`, message => {
+                if (stopped.current || stompClient.current !== client) return;
                 const roster = JSON.parse(message.body);
+                const nextIds = new Set(roster.map(member => String(member.id)));
+                const previous = previousRoster.current;
+                if (nextIds.has(String(currentUser.id))) {
+                    if (isSpeakerOnRef.current) {
+                        if (!hasJoinedVoice.current || (previous && [...nextIds].some(id => !previous.has(id)))) playVoiceSound('join');
+                        else if (previous && [...previous].some(id => !nextIds.has(id))) playVoiceSound('leave');
+                    }
+                    hasJoinedVoice.current = true;
+                }
+                previousRoster.current = nextIds;
                 musicMembersRef.current = roster;
                 setMembers(roster);
                 syncPeers(roster);
@@ -348,8 +371,12 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
             client.subscribe(`/topic/voice.signal.${channelId}`, message => {
                 if (!stopped.current && stompClient.current === client) handleVoiceSignal(JSON.parse(message.body));
             });
-            client.subscribe(`/topic/music.${channelId}`, message => handleMusicCommand(JSON.parse(message.body)));
-            client.subscribe(`/topic/music.sync.${channelId}`, message => handleMusicSync(JSON.parse(message.body)));
+            client.subscribe(`/topic/music.${channelId}`, message => {
+                if (!stopped.current && stompClient.current === client) handleMusicCommand(JSON.parse(message.body));
+            });
+            client.subscribe(`/topic/music.sync.${channelId}`, message => {
+                if (!stopped.current && stompClient.current === client) handleMusicSync(JSON.parse(message.body));
+            });
             client.send(`/app/voice.join/${channelId}`, {}, JSON.stringify(currentUser));
             UserService.updateStatus(currentUser.id, 'ONLINE').catch(error => console.warn('[Voice] Không cập nhật được Online:', error.message));
             sendVoiceSignal({ from: currentUser.id, to: 'all', type: 'screen-share-query' });
@@ -903,7 +930,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
         }
         if (screenShareOwnerRef.current) {
             setMediaError('Đang có người chia sẻ màn hình.');
-            Alert.alert('Chia sẻ màn hình', 'Đang có người chia sẻ màn hình.');
+            showNotice('Chia sẻ màn hình', 'Đang có người chia sẻ màn hình.');
             return;
         }
         if (!stompClient.current?.connected) return;
@@ -968,7 +995,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
                 stream.getTracks().forEach(track => track.stop());
                 stream.release?.();
                 setMediaError('Đang có người chia sẻ màn hình.');
-            Alert.alert('Chia sẻ màn hình', 'Đang có người chia sẻ màn hình.');
+            showNotice('Chia sẻ màn hình', 'Đang có người chia sẻ màn hình.');
                 return;
             }
             const track = stream.getVideoTracks().find(track => track.readyState !== 'ended');
@@ -1215,6 +1242,9 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
 
     const leaveVoiceSession = () => {
         if (stopped.current) return;
+        if (hasJoinedVoice.current && isSpeakerOnRef.current) playVoiceSound('leave');
+        hasJoinedVoice.current = false;
+        previousRoster.current = null;
         stopped.current = true;
         voiceSessionVersion.current += 1;
         screenShareRevision.current = 0;
@@ -1252,7 +1282,10 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
             try { client.send('/app/voice.leave/' + channelId + '/' + currentUser.id, {}); }
             catch (error) { console.warn('[Voice] Không gửi được lệnh rời kênh:', error.message); }
         }
-        try { client?.disconnect(); } catch (_) { }
+        try {
+            if (client?.connected) client.disconnect();
+            else client?.ws?.close();
+        } catch (_) { }
         peers.current.forEach(peer => { try { peer.close(); } catch (_) { } });
         peers.current.clear();
         remoteAudioElements.current.forEach(audio => { audio.pause(); audio.srcObject = null; });
@@ -1275,7 +1308,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
         setAudioModeAsync({ allowsRecording: false, shouldPlayInBackground: false, interruptionMode: 'mixWithOthers' }).catch(() => {});
     };
 
-    const leaveChannel = () => {
+    const leaveChannel = ({ navigate = true } = {}) => {
         // Ngắt phiên ngay cả khi route hiện tại không có lịch sử để goBack.
         voiceMountVersion.current += 1;
         if (String(global.activeVoiceSession?.channelId) === String(channelId)
@@ -1290,8 +1323,10 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
             try { musicSound.current?.remove(); } catch (_) { }
             musicSound.current = null;
             musicSoundUrl.current = null;
-            if (navigation.canGoBack()) navigation.goBack();
-            else navigation.replace('Main');
+            if (!embedded && navigate) {
+                if (navigation.canGoBack()) navigation.goBack();
+                else navigation.replace('Main');
+            }
             onLeave?.();
         }
     };
@@ -1410,7 +1445,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
                     });
                 } catch (_) { }
             }));
-            setSpeakingIds([...active]);
+            if (isMounted.current && !stopped.current) setSpeakingIds([...active]);
         }, 700);
         return () => clearInterval(timer);
     }, []);
@@ -1574,7 +1609,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
 
     const loadChannelMusic = async () => {
         const data = await UserService.getChannelPlaylist(channelId);
-        if (!isMounted.current) return;
+        if (!isMounted.current || stopped.current) return;
         playlistRef.current = data;
         setPlaylist(data);
     };
@@ -1608,7 +1643,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
                     loadChannelMusic();
                 }
             }
-        } catch (err) { Alert.alert("Lỗi", "Không thể tải file."); } finally { setIsUploading(false); }
+        } catch (err) { showNotice("Lỗi", "Không thể tải file."); } finally { setIsUploading(false); }
     };
 
     const addMusicViaLink = async () => {
@@ -1724,9 +1759,9 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
             } catch (error) {
                 console.error("Lỗi xóa nhạc:", error);
                 if (Platform.OS === 'web') {
-                    alert("Không thể xóa bài hát lúc này.");
+                    showNotice('Thông báo', "Không thể xóa bài hát lúc này.");
                 } else {
-                    Alert.alert("Lỗi", "Không thể xóa bài hát lúc này.");
+                    showNotice("Lỗi", "Không thể xóa bài hát lúc này.");
                 }
             }
         };
@@ -1769,14 +1804,14 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
     /> : <Text style={styles.screenShareWaiting}>Đang kết nối màn hình...</Text>);
 
     return (
-        <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+        <SafeAreaView nativeID={embedded ? 'embedded-voice-channel' : undefined} style={[styles.container, embedded && styles.embeddedContainer]} edges={embedded ? [] : ['top', 'bottom', 'left', 'right']}>
             {Platform.OS === 'ios' && !isExpoGo && ScreenCapturePickerView && <ScreenCapturePickerView
                 ref={screenCapturePickerRef} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }}
             />}
             <View style={styles.callHeader}>
-                <TouchableOpacity style={styles.headerBack} onPress={() => navigation.goBack()} accessibilityRole="button" accessibilityLabel="Quay lại, vẫn giữ kết nối kênh thoại">
+                {!embedded && <TouchableOpacity style={styles.headerBack} onPress={() => navigation.goBack()} accessibilityRole="button" accessibilityLabel="Quay lại, vẫn giữ kết nối kênh thoại">
                     <Ionicons name="chevron-back" size={25} color="#dcddde" />
-                </TouchableOpacity>
+                </TouchableOpacity>}
                 <Ionicons name="volume-high" size={22} color="#949ba4" />
                 <View style={styles.channelHeading}>
                     <Text style={styles.channelTitle} numberOfLines={1}>{channelName}</Text>
@@ -1786,6 +1821,9 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
                     <Ionicons name="people" size={17} color="#b5bac1" />
                     <Text style={styles.memberCountText}>{isPreview ? 'Xem trước' : members.length}</Text>
                 </View>
+                {embedded && onToggleMembers && <TouchableOpacity onPress={onToggleMembers} style={styles.headerBack} accessibilityRole="button" accessibilityLabel="Danh sách thành viên" accessibilityState={{ expanded: membersVisible }}>
+                    <Ionicons name="people-outline" size={22} color={membersVisible ? '#dcddde' : '#949ba4'} />
+                </TouchableOpacity>}
             </View>
 
             {isPreview && <View style={styles.previewBanner}>
@@ -2060,6 +2098,7 @@ export default function VoiceChannelScreen({ route, navigation, onLeave }) {
 
 const styles = StyleSheet.create({
     container: { flex: 1, minHeight: 0, backgroundColor: '#0b0c0f' },
+    embeddedContainer: { minWidth: 0, backgroundColor: '#36393f' },
     callHeader: { minHeight: 64, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: '#25262b', gap: 10 },
     headerBack: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
     channelHeading: { flex: 1 },

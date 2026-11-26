@@ -3,6 +3,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import 'text-encoding-polyfill';
 import AppNavigator from './src/navigation/AppNavigator';
+import NotificationHost from './src/components/NotificationHost';
 
 // Thêm đoạn code này vào đây
 if (typeof global.self === 'undefined') {
@@ -15,6 +16,7 @@ export default function App() {
             <NavigationContainer>
                 <StatusBar style="light" />
                 <AppNavigator />
+                <NotificationHost />
             </NavigationContainer>
         </SafeAreaProvider>
     );

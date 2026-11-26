@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import axios from 'axios';
 import { Platform } from 'react-native'; // 👇 QUAN TRỌNG: Thêm cái này để fix lỗi upload ảnh
 import { BASE_URL } from '../utils/constants';
+import { createServerInviteLink } from '../utils/serverInviteLinks';
 
 
 const UserService = {
@@ -82,8 +83,7 @@ const UserService = {
             return response.data;
         } catch (error) {
             // Lấy thông báo lỗi cụ thể từ Backend trả về (ResponseEntity.body)
-            const msg = error.response?.data || "Lỗi kết nối Server";
-            throw msg;
+            throw error;
         }
     },
     logout: async () => {
@@ -419,6 +419,18 @@ const UserService = {
         });
         return response.data;
     },
+    getServerPermissions: async (serverId) => {
+        const token = await UserService.getToken();
+        const response = await axios.get(`${BASE_URL}/servers/${serverId}/permissions`, { headers: { Authorization: `Bearer ${token}` } });
+        return response.data;
+    },
+    updateServerInvitePermission: async (serverId, memberId, allowed) => {
+        const token = await UserService.getToken();
+        const response = await axios.put(`${BASE_URL}/servers/${serverId}/members/${memberId}/invite-permission`, null, {
+            params: { allowed }, headers: { Authorization: `Bearer ${token}` },
+        });
+        return response.data;
+    },
     updateServerMemberRole: async (serverId, memberId, role) => {
         const token = await UserService.getToken();
         const response = await axios.put(`${BASE_URL}/servers/${serverId}/members/${memberId}/role`, null, {
@@ -434,7 +446,7 @@ const UserService = {
             const response = await axios.get(`${BASE_URL}/servers/${serverId}/invite-link`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
-            return response.data;
+            return createServerInviteLink(response.data);
         } catch (error) {
             console.error("Lỗi lấy link mời:", error);
             return null;

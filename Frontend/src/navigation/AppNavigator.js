@@ -4,7 +4,10 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 
 import { useEffect, useState } from 'react';
 
-import { ActivityIndicator, View } from 'react-native';
+import { ActivityIndicator, DeviceEventEmitter, View } from 'react-native';
+import * as Linking from 'expo-linking';
+import { parseFriendLink } from '../utils/friendLinks';
+import { parseServerInvite } from '../utils/serverInviteLinks';
 import AddFriendScreen from '../screens/AddFriendScreen';
 import AddServerOptionsScreen from '../screens/AddServerOptionsScreen';
 import ChangePasswordScreen from '../screens/ChangePasswordScreen';
@@ -29,10 +32,13 @@ export default function AppNavigator() {
     useEffect(() => {
         const checkLoginStatus = async () => {
             try {
-                console.log("...Đang kiểm tra đăng nhập...");
+                const initialUrl = await Linking.getInitialURL().catch(() => null);
+                const inviteCode = parseServerInvite(initialUrl);
+                const targetId = parseFriendLink(initialUrl);
+                if (inviteCode) { await AsyncStorage.removeItem('nagomi.pending-friend'); await AsyncStorage.setItem('nagomi.pending-server-invite', inviteCode); }
+                else if (targetId) { await AsyncStorage.removeItem('nagomi.pending-server-invite'); await AsyncStorage.setItem('nagomi.pending-friend', String(targetId)); }
                 const token = await AsyncStorage.getItem('userToken');
                 const userId = await AsyncStorage.getItem('userId');
-                console.log("Token:", token, "UserID:", userId);
                 if (token && userId) {
 
                     // 👇 SỬA Ở ĐÂY: Chuyển hướng vào 'Main' thay vì 'Home'
@@ -43,12 +49,28 @@ export default function AppNavigator() {
             } catch (e) {
                 console.warn("Lỗi check token:", e);
             } finally {
-                console.log("Đã kiểm tra xong, tắt loading.");
                 setIsLoading(false);
             }
         };
         checkLoginStatus();
 
+    }, []);
+    useEffect(() => {
+        const listener = Linking.addEventListener('url', async ({ url }) => {
+            const inviteCode = parseServerInvite(url);
+            if (inviteCode) {
+                await AsyncStorage.removeItem('nagomi.pending-friend');
+                await AsyncStorage.setItem('nagomi.pending-server-invite', inviteCode);
+                DeviceEventEmitter.emit('nagomi:server-invite', { inviteCode });
+                return;
+            }
+            const targetId = parseFriendLink(url);
+            if (!targetId) return;
+            await AsyncStorage.removeItem('nagomi.pending-server-invite');
+            await AsyncStorage.setItem('nagomi.pending-friend', String(targetId));
+            DeviceEventEmitter.emit('nagomi:friend-link', { targetId });
+        });
+        return () => listener.remove();
     }, []);
     if (isLoading) {
         return (

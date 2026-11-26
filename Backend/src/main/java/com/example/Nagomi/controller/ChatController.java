@@ -100,10 +100,11 @@ public class ChatController {
         if (userId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
         if (message == null) return ResponseEntity.notFound().build();
         if (!message.getSenderId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể xóa tin nhắn của mình.");
+        // Chỉ thông báo xóa sau khi dữ liệu đã được xóa thành công.
+        msgRepo.delete(message);
         Map<String, Object> deleted = Map.of("action", "DELETE", "id", messageId);
         messagingTemplate.convertAndSend("/topic/private/" + message.getSenderId(), (Object) deleted);
         messagingTemplate.convertAndSend("/topic/private/" + message.getReceiverId(), (Object) deleted);
-        msgRepo.delete(message);
         return ResponseEntity.ok().build();
     }
 

@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
     ActivityIndicator,
@@ -5,7 +6,6 @@ import {
     AppState,
     DeviceEventEmitter,
     FlatList,
-    Image,
     Modal,
     ScrollView,
     StyleSheet,
@@ -28,9 +28,14 @@ import { Stomp } from 'stompjs/lib/stomp';
 import Avatar from '../components/Avatar';
 import { useVoiceSession } from '../components/VoiceSessionHost';
 import FriendList from '../components/FriendList';
+import MemberSelectionModal from '../components/MemberSelectionModal';
+import ServerMemberList from '../components/ServerMemberList';
+import useServerActions from '../hooks/useServerActions';
 import { ChatContent } from './ChatScreen';
+import { VoiceChannelContent } from './VoiceChannelScreen';
 import UserService from '../services/UserService';
-import { BASE_URL, BASE_URL_IMG, SOCKET_URL, } from '../utils/constants';
+import { BASE_URL, SOCKET_URL } from '../utils/constants';
+import { uniqueById } from '../utils/uniqueById';
 
 const API_URL = BASE_URL;
 export default function MainLayout({ navigation, route }) {
@@ -43,8 +48,56 @@ export default function MainLayout({ navigation, route }) {
     const [directMessageData, setDirectMessageData] = useState({ friends: [], pendingCount: 0, isLoading: true });
     const [servers, setServers] = useState([]);
     const [selectedServer, setSelectedServer] = useState(null);
+    const [serverInvitePermissions, setServerInvitePermissions] = useState({});
+    const invitePermissionRequests = useRef(new Map());
+    const selectedServerId = useRef(null);
+    const channelRequest = useRef(0);
+    const [selectedChannel, setSelectedChannel] = useState(null);
+    const [memberPanelOpen, setMemberPanelOpen] = useState(null);
+    const membersVisible = memberPanelOpen ?? (width >= 1200);
+    const [membersLoading, setMembersLoading] = useState(false);
+    const [membersError, setMembersError] = useState('');
+    const membersRequest = useRef(0);
+    const presenceUpdates = useRef(new Map());
+    const applyServerPresence = (server, requestStartedAt = 0) => {
+        const updateUser = user => {
+            if (!user) return user;
+            const update = presenceUpdates.current.get(String(user.id));
+            return update && update.receivedAt >= requestStartedAt ? { ...user, status: update.status } : user;
+        };
+        return { ...server, owner: updateUser(server.owner), members: (server.members || []).map(updateUser) };
+    };
+    useEffect(() => { setMemberPanelOpen(null); }, [width >= 1200, selectedServer?.id]);
+    const [embeddedVoiceChannelId, setEmbeddedVoiceChannelId] = useState(null);
+    // Khi thu hẹp cửa sổ, phòng nhúng được tháo và dọn phiên; không tự vào lại.
+    useEffect(() => {
+        if (!isWideLayout) setEmbeddedVoiceChannelId(null);
+    }, [isWideLayout]);
+    const [serverMenuOpen, setServerMenuOpen] = useState(false);
+    const [channelsLoading, setChannelsLoading] = useState(false);
+    const [channelsError, setChannelsError] = useState('');
+    const { isLeavingServer, handleLeaveServer, handleDeleteServer } = useServerActions({ server: selectedServer, navigation, returnToMain: false });
     const [channels, setChannels] = useState([]);
     const [currentUser, setCurrentUser] = useState(null);
+    useEffect(() => {
+        if (!currentUser?.id) return;
+        let active = true;
+        const openFriendLink = async targetId => {
+            if (!targetId || !active) return;
+            await AsyncStorage.removeItem('nagomi.pending-friend');
+            if (active) navigation.navigate('AddFriend', { friendLinkId: targetId });
+        };
+        const listener = DeviceEventEmitter.addListener('nagomi:friend-link', ({ targetId }) => openFriendLink(targetId));
+        const openServerInvite = async inviteCode => {
+            if (!inviteCode || !active) return;
+            await AsyncStorage.removeItem('nagomi.pending-server-invite');
+            if (active) navigation.navigate('JoinServer', { inviteCode });
+        };
+        const inviteListener = DeviceEventEmitter.addListener('nagomi:server-invite', ({ inviteCode }) => openServerInvite(inviteCode));
+        AsyncStorage.getItem('nagomi.pending-friend').then(openFriendLink).catch(() => {});
+        AsyncStorage.getItem('nagomi.pending-server-invite').then(openServerInvite).catch(() => {});
+        return () => { active = false; listener.remove(); inviteListener.remove(); };
+    }, [currentUser?.id, navigation]);
     const currentUserRef = useRef(null);
     const sessionExpiredRef = useRef(false);
     const [isLoading, setIsLoading] = useState(true);
@@ -66,7 +119,7 @@ export default function MainLayout({ navigation, route }) {
     const [newChannelName, setNewChannelName] = useState('');
     const [newChannelType, setNewChannelType] = useState('TEXT');
 
-    // const [inviteModalVisible, setInviteModalVisible] = useState(false);
+    const [inviteModalVisible, setInviteModalVisible] = useState(false);
     // const [myFriends, setMyFriends] = useState([]);
 
     const [createServerVisible, setCreateServerVisible] = useState(false);
@@ -87,24 +140,30 @@ export default function MainLayout({ navigation, route }) {
                 const userId = await AsyncStorage.getItem('userId');
 
                 if (token && userId) {
-                    console.log("🔄 Màn hình được focus: Đang làm mới danh sách Server...");
                     // Gọi lại hàm loadServers để cập nhật dữ liệu mới nhất từ DB
                     await loadServers(userId, token);
 
                     // Kiểm tra xem Server đang chọn (selectedServer) còn tồn tại không
                     // Nếu chủ nhóm xóa server đó rồi, ta phải reset selectedServer về null
                     if (selectedServer) {
+                        if (String(selectedServerId.current) !== String(selectedServer.id)) return;
+                        loadInvitePermission(selectedServer.id);
+                        const requestId = membersRequest.current;
+                        const requestStartedAt = Date.now();
                         try {
                             const checkServer = await axios.get(`${API_URL}/servers/${selectedServer.id}`, {
                                 headers: { 'Authorization': `Bearer ${token}` }
                             });
                             // Nếu server không còn tồn tại (null hoặc 404), đẩy người dùng ra FriendList
+                            if (requestId !== membersRequest.current || String(selectedServerId.current) !== String(selectedServer.id)) return;
                             if (!checkServer.data) {
                                 setSelectedServer(null);
+                            } else if (String(selectedServerId.current) === String(selectedServer.id)) {
+                                setSelectedServer(previous => previous && String(previous.id) === String(selectedServer.id) ? applyServerPresence({ ...previous, ...checkServer.data }, requestStartedAt) : previous);
                             }
                         } catch (e) {
                             // Nếu lỗi 404 (Server đã bị xóa), đẩy ra màn hình bạn bè
-                            setSelectedServer(null);
+                            if (e.response?.status === 404 && String(selectedServerId.current) === String(selectedServer.id)) setSelectedServer(null);
                         }
                     }
                 }
@@ -112,15 +171,33 @@ export default function MainLayout({ navigation, route }) {
 
             fetchServers();
             return () => { };
-        }, [selectedServer]) // Thêm selectedServer vào dependency để kiểm tra
+        }, [selectedServer?.id])
     );
     useEffect(() => {
-        const listener = DeviceEventEmitter.addListener('NagomiServerLeft', ({ serverId }) => {
-            setServers(previous => previous.filter(server => String(server.id) !== String(serverId)));
-            setSelectedServer(previous => String(previous?.id) === String(serverId) ? null : previous);
-            setChannels([]);
+        const statusListener = DeviceEventEmitter.addListener('nagomi:user-status', updatedUser => {
+            if (updatedUser?.id == null || !['ONLINE', 'OFFLINE'].includes(updatedUser.status)) return;
+            presenceUpdates.current.set(String(updatedUser.id), { ...updatedUser, receivedAt: Date.now() });
+            setSelectedServer(previous => previous ? applyServerPresence(previous) : previous);
         });
-        return () => listener.remove();
+        const listener = DeviceEventEmitter.addListener('NagomiServerLeft', ({ serverId }) => {
+            const permissionKey = String(serverId);
+            invitePermissionRequests.current.set(permissionKey, (invitePermissionRequests.current.get(permissionKey) || 0) + 1);
+            setServerInvitePermissions(previous => { const next = { ...previous }; delete next[permissionKey]; return next; });
+            setServers(previous => previous.filter(server => String(server.id) !== String(serverId)));
+            if (String(selectedServerId.current) === String(serverId)) {
+                selectedServerId.current = null;
+                channelRequest.current += 1;
+                setSelectedServer(null);
+                setSelectedChannel(null);
+                setDirectMessageTab('friends');
+                setSelectedDirectMessage(null);
+                setChannels([]);
+                setChannelsLoading(false);
+                setServerMenuOpen(false);
+                setInviteModalVisible(false);
+            }
+        });
+        return () => { listener.remove(); statusListener.remove(); };
     }, []);
     // 1. Khởi tạo
     useEffect(() => {
@@ -182,12 +259,6 @@ export default function MainLayout({ navigation, route }) {
             navigation.setParams({ openCreateServer: null });
         }
     }, [route.params?.openCreateServer]);
-    useEffect(() => {
-        if (selectedServer) {
-            console.log("🔍 [DEBUG] Current User ID:", currentUser?.id);
-            console.log("🔍 [DEBUG] Server Owner Info:", selectedServer.owner);
-        }
-    }, [selectedServer]);
     // Hàm phụ cập nhật nhanh status
     const refreshStatus = async (status) => {
         if (sessionExpiredRef.current) return;
@@ -219,7 +290,6 @@ export default function MainLayout({ navigation, route }) {
     //         // Lắng nghe topic chung về trạng thái
     //         stompClient.current.subscribe('/topic/status', (msg) => {
     //             const updatedUser = JSON.parse(msg.body);
-    //             console.log(`User ${updatedUser.username} is now ${updatedUser.status}`);
     //         });
     //     });
     // };
@@ -258,8 +328,10 @@ export default function MainLayout({ navigation, route }) {
             global.stompClient = client;
             // 1. Đăng ký lắng nghe TRƯỚC
             stompClient.current.subscribe('/topic/status', (msg) => {
+                if (!statusSocketActive.current || stompClient.current !== client) return;
                 const updatedUser = JSON.parse(msg.body);
-                console.log(`User ${updatedUser.username} is now ${updatedUser.status}`);
+                const previous = presenceUpdates.current.get(String(updatedUser.id));
+                if (previous?.status === updatedUser.status && previous?.username === updatedUser.username && previous?.avatarUrl === updatedUser.avatarUrl) return;
 
                 // Cập nhật danh sách ngay khi nhận tín hiệu trạng thái.
                 DeviceEventEmitter.emit('nagomi:user-status', updatedUser);
@@ -279,12 +351,19 @@ export default function MainLayout({ navigation, route }) {
                         clearIncomingCall();
                     }
                 } catch (error) {
-                    console.log('Lỗi nhận tín hiệu cuộc gọi:', error.message);
+                    console.warn('Lỗi nhận tín hiệu cuộc gọi:', error.message);
                 }
+            });
+            client.subscribe(`/topic/server.permissions.${userId}`, message => {
+                if (!statusSocketActive.current || stompClient.current !== client) return;
+                const event = JSON.parse(message.body);
+                if (String(event.userId) !== String(userId) || event.serverId == null) return;
+                const key = String(event.serverId);
+                invitePermissionRequests.current.set(key, (invitePermissionRequests.current.get(key) || 0) + 1);
+                setServerInvitePermissions(previous => ({ ...previous, [key]: event.canCreateInviteLink === true }));
             });
             // 2. Sau khi đã lắng nghe thành công, mới gọi API báo "Tôi đã ONLINE"
             if (userId) {
-                console.log("Socket connected! Sending ONLINE status...");
                 refreshStatus('ONLINE');
             }
 
@@ -367,6 +446,8 @@ export default function MainLayout({ navigation, route }) {
         setIncomingCall(null);
         incomingCallRef.current = null;
         navigation.navigate('VideoCall', {
+            callType: signal.callType || 'video',
+            myAvatarUrl: currentUser.avatarUrl,
             myId: currentUser.id,
             myUsername: currentUser.username,
             friendId: signal.fromUserId,
@@ -388,7 +469,7 @@ export default function MainLayout({ navigation, route }) {
             // ❌ XÓA DÒNG NÀY ĐI (Dòng này gây lỗi mở nhầm Modal Mời Bạn Bè)
             // setInviteModalVisible(true); 
         } else {
-            Alert.alert("Lỗi", "Không thể tạo hoặc lấy link mời.");
+            showNotice("Lỗi", "Không thể tạo hoặc lấy link mời.");
         }
     };
 
@@ -399,7 +480,7 @@ export default function MainLayout({ navigation, route }) {
             });
 
             if (res.data && Array.isArray(res.data)) {
-                setServers(res.data);
+                setServers(uniqueById(res.data));
                 setSelectedServer(previous => previous && !res.data.some(server => String(server.id) === String(previous.id)) ? null : previous);
             } else {
                 setServers([]);
@@ -410,20 +491,83 @@ export default function MainLayout({ navigation, route }) {
         }
     };
 
+    const leaveCurrentVoice = () => {
+        global.activeVoiceSession?.leave?.({ navigate: false });
+        if (voice?.session) voice.close();
+        setEmbeddedVoiceChannelId(null);
+    };
+
     const handleSelectServer = async (server) => {
-        setSelectedServer(server);
+        if (isWideLayout && String(selectedServerId.current) === String(server.id)) return;
+        if (isWideLayout) leaveCurrentVoice();
+        selectedServerId.current = server.id;
+        loadInvitePermission(server.id);
+        setSelectedChannel(null);
+        setChannels([]);
+        setServerMenuOpen(false);
+        setInviteModalVisible(false);
+        setSelectedServer(applyServerPresence(server));
         loadChannels(server.id);
     };
 
     const loadChannels = async (serverId) => {
+        const requestId = ++channelRequest.current;
+        setChannelsLoading(true);
+        setChannelsError('');
         try {
             const token = await AsyncStorage.getItem('userToken');
             const res = await axios.get(`${BASE_URL}/channels/server/${serverId}`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
-            setChannels(res.data);
-        } catch (e) { console.error("Lỗi load kênh:", e); }
+            if (requestId !== channelRequest.current || String(selectedServerId.current) !== String(serverId)) return;
+            const nextChannels = uniqueById(res.data);
+            setChannels(nextChannels);
+            setSelectedChannel(previous => nextChannels.find(channel => String(channel.id) === String(previous?.id)) || nextChannels.find(channel => channel.type === 'TEXT') || null);
+        } catch (e) {
+            if (requestId !== channelRequest.current || String(selectedServerId.current) !== String(serverId)) return;
+            console.error("Lỗi load kênh:", e);
+            setChannelsError('Không thể tải danh sách kênh.');
+        } finally {
+            if (requestId === channelRequest.current && String(selectedServerId.current) === String(serverId)) setChannelsLoading(false);
+        }
     };
+
+    const loadInvitePermission = async serverId => {
+        const key = String(serverId);
+        const requestId = (invitePermissionRequests.current.get(key) || 0) + 1;
+        invitePermissionRequests.current.set(key, requestId);
+        try {
+            const permissions = await UserService.getServerPermissions(serverId);
+            if (statusSocketActive.current && invitePermissionRequests.current.get(key) === requestId) {
+                setServerInvitePermissions(previous => ({ ...previous, [key]: permissions.canCreateInviteLink === true }));
+            }
+        } catch {
+            if (statusSocketActive.current && invitePermissionRequests.current.get(key) === requestId) {
+                setServerInvitePermissions(previous => ({ ...previous, [key]: false }));
+            }
+        }
+    };
+    const refreshSelectedServer = async (serverId = selectedServer?.id) => {
+        if (serverId == null || String(selectedServerId.current) !== String(serverId)) return;
+        const requestId = ++membersRequest.current;
+        const requestStartedAt = Date.now();
+        setMembersLoading(true);
+        setMembersError('');
+        try {
+            const server = await UserService.getServerById(serverId);
+            if (requestId === membersRequest.current && String(selectedServerId.current) === String(serverId)) {
+                setSelectedServer(previous => previous && String(previous.id) === String(serverId) ? applyServerPresence({ ...previous, ...server }, requestStartedAt) : previous);
+            }
+        } catch (error) {
+            if (requestId === membersRequest.current && String(selectedServerId.current) === String(serverId)) setMembersError('Không thể tải danh sách thành viên.');
+        } finally {
+            if (requestId === membersRequest.current && String(selectedServerId.current) === String(serverId)) setMembersLoading(false);
+        }
+    };
+    useEffect(() => {
+        if (isWideLayout && selectedServer?.id != null) refreshSelectedServer(selectedServer.id);
+        return () => { membersRequest.current += 1; };
+    }, [selectedServer?.id, isWideLayout]);
 
     // --- LOGIC TẠO SERVER ---
     const openCreateServerModal = () => {
@@ -440,22 +584,17 @@ export default function MainLayout({ navigation, route }) {
     };
 
     const pickServerIcon = async () => {
-        console.log("👉 [DEBUG] 1. Người dùng đã bấm nút chọn ảnh Server");
 
         try {
             // Bước 1: Xin quyền truy cập (Quan trọng)
-            console.log("👉 [DEBUG] 2. Đang xin quyền truy cập thư viện...");
             const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-            console.log("👉 [DEBUG] 3. Trạng thái quyền:", status);
 
             if (status !== 'granted') {
-                alert('Bạn cần cấp quyền truy cập ảnh để tải icon!');
-                console.log("❌ [DEBUG] Quyền bị từ chối");
+                showNotice('Thông báo', 'Bạn cần cấp quyền truy cập ảnh để tải icon!');
                 return;
             }
 
             // Bước 2: Mở thư viện ảnh
-            console.log("👉 [DEBUG] 4. Đang mở thư viện ảnh...");
 
             // Lưu ý: Dùng chuỗi 'Images' để tránh lỗi phiên bản
             let result = await ImagePicker.launchImageLibraryAsync({
@@ -465,39 +604,34 @@ export default function MainLayout({ navigation, route }) {
                 quality: 0.5,
             });
 
-            console.log("👉 [DEBUG] 5. Kết quả chọn ảnh:", result.canceled ? "Đã hủy" : "Đã chọn");
 
             if (!result.canceled) {
-                console.log("👉 [DEBUG] 6. URI ảnh:", result.assets[0].uri);
 
                 setIsUploadingServerIcon(true); // Bật loading
 
                 // Bước 3: Upload lên Server Java
                 const serverPath = await UserService.uploadImage(result.assets[0].uri);
-                console.log("👉 [DEBUG] 7. Đường dẫn từ Server trả về:", serverPath);
 
                 setIsUploadingServerIcon(false); // Tắt loading
 
                 if (serverPath) {
                     setNewServerIcon(serverPath);
-                    console.log("✅ [DEBUG] Đã set icon thành công");
                 } else {
-                    Alert.alert("Lỗi", "Upload thất bại (Server trả về null)");
+                    showNotice("Lỗi", "Upload thất bại (Server trả về null)");
                 }
             } else {
-                console.log("⚠️ [DEBUG] Người dùng đã bấm Hủy chọn ảnh");
                 setIsUploadingServerIcon(false); // Quan trọng: Tắt loading nếu hủy
             }
 
         } catch (error) {
             console.error("❌ [DEBUG] Lỗi nghiêm trọng (Crash):", error);
-            Alert.alert("Lỗi ứng dụng", error.message);
+            showNotice("Lỗi ứng dụng", error.message);
             setIsUploadingServerIcon(false);
         }
     };
 
     const submitCreateServer = async () => {
-        if (!newServerName.trim()) return Alert.alert("Lỗi", "Nhập tên Server!");
+        if (!newServerName.trim()) return showNotice("Lỗi", "Nhập tên Server!");
 
         const result = await UserService.createServer(newServerName, newServerIcon);
 
@@ -505,21 +639,20 @@ export default function MainLayout({ navigation, route }) {
             setCreateServerVisible(false);
             const token = await AsyncStorage.getItem('userToken');
             loadServers(currentUser.id, token);
-            Alert.alert("Thành công", `Đã tạo ${newServerName}`);
+            showNotice("Thành công", `Đã tạo ${newServerName}`);
         } else {
-            Alert.alert("Lỗi", "Không thể tạo Server");
+            showNotice("Lỗi", "Không thể tạo Server");
         }
     };
 
     // --- LOGIC ĐỔI AVATAR USER ---
     const handleChangeUserAvatar = async () => {
-        console.log("👉 [USER AVATAR] Bắt đầu đổi Avatar...");
 
         try {
             // 1. Xin quyền truy cập ảnh
             const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
             if (status !== 'granted') {
-                Alert.alert("Lỗi", "Cần cấp quyền truy cập ảnh để đổi Avatar!");
+                showNotice("Lỗi", "Cần cấp quyền truy cập ảnh để đổi Avatar!");
                 return;
             }
 
@@ -532,19 +665,16 @@ export default function MainLayout({ navigation, route }) {
             });
 
             if (result.canceled) {
-                console.log("👉 [USER AVATAR] Đã hủy chọn.");
                 return;
             }
 
             // 3. Bắt đầu Upload
-            console.log("👉 [USER AVATAR] Đang upload:", result.assets[0].uri);
             setIsUploadingUserAvatar(true); // Bật loading spinner ở footer
 
             // Upload file lên server Java -> Nhận về đường dẫn (ví dụ: /uploads/abc.jpg)
             const serverPath = await UserService.uploadImage(result.assets[0].uri);
 
             if (serverPath) {
-                console.log("✅ [USER AVATAR] Upload thành công:", serverPath);
 
                 // 4. Cập nhật thông tin User trong Database
                 // Hàm này đã có sẵn trong UserService.js bạn tạo trước đó
@@ -559,14 +689,14 @@ export default function MainLayout({ navigation, route }) {
                     avatarUrl: newAvatarUrlWithCacheBust
                 }));
 
-                Alert.alert("Thành công", "Đã cập nhật Avatar mới!");
+                showNotice("Thành công", "Đã cập nhật Avatar mới!");
             } else {
-                Alert.alert("Lỗi", "Upload ảnh thất bại (Server trả về null)");
+                showNotice("Lỗi", "Upload ảnh thất bại (Server trả về null)");
             }
 
         } catch (error) {
             console.error("❌ [USER AVATAR] Lỗi:", error);
-            Alert.alert("Lỗi", "Có lỗi xảy ra khi đổi Avatar.");
+            showNotice("Lỗi", "Có lỗi xảy ra khi đổi Avatar.");
         } finally {
             // 6. Tắt loading dù thành công hay thất bại
             setIsUploadingUserAvatar(false);
@@ -580,14 +710,14 @@ export default function MainLayout({ navigation, route }) {
     };
 
     const submitCreateChannel = async () => {
-        if (!newChannelName.trim()) return alert("Nhập tên kênh!");
+        if (!newChannelName.trim()) return showNotice('Thông báo', "Nhập tên kênh!");
         const result = await UserService.createChannel(selectedServer.id, newChannelName, newChannelType);
         if (result) {
             setCreateChannelVisible(false);
             setNewChannelName('');
             loadChannels(selectedServer.id);
         } else {
-            alert("Lỗi tạo kênh");
+            showNotice('Thông báo', "Lỗi tạo kênh");
         }
     };
 
@@ -614,9 +744,17 @@ export default function MainLayout({ navigation, route }) {
     // --- VÀO CHAT ---
     const handleJoinChannel = (channel) => {
         if (!currentUser) return;
+        if (isWideLayout) {
+            if (channel.type === 'VOICE' && String(embeddedVoiceChannelId) === String(channel.id)) return;
+            leaveCurrentVoice();
+            setEmbeddedVoiceChannelId(channel.type === 'VOICE' ? channel.id : null);
+        }
+        setSelectedChannel(channel);
+        setServerMenuOpen(false);
 
         if (channel.type === 'VOICE') {
-            if (global.activeVoiceSession && String(global.activeVoiceSession.channelId) !== String(channel.id)) global.activeVoiceSession.leave?.();
+            if (isWideLayout) return;
+            if (global.activeVoiceSession && String(global.activeVoiceSession.channelId) !== String(channel.id)) global.activeVoiceSession.leave?.({ navigate: false });
             // 👇 ĐIỀU HƯỚNG SANG MÀN HÌNH VOICE CHANNEL
             navigation.navigate('VoiceChannel', {
                 channelId: channel.id,
@@ -624,7 +762,7 @@ export default function MainLayout({ navigation, route }) {
                 channelName: channel.name,
                 currentUser: currentUser // Truyền thông tin user để hiện Avatar
             });
-        } else {
+        } else if (!isWideLayout) {
             // Kênh Text cũ
             navigation.navigate('Chat', {
                 channelId: channel.id,
@@ -651,6 +789,8 @@ export default function MainLayout({ navigation, route }) {
     };
     const textChannels = channels.filter(c => c.type === 'TEXT');
     const voiceChannels = channels.filter(c => c.type === 'VOICE');
+    const isSelectedServerOwner = !!selectedServer && !!currentUser && String(selectedServer.owner?.id ?? selectedServer.ownerId) === String(currentUser.id);
+    const canCreateSelectedInviteLink = isSelectedServerOwner || serverInvitePermissions[String(selectedServer?.id)] === true;
     const filteredDirectMessages = directMessageData.friends.filter(friend =>
         (friend.username || '').toLocaleLowerCase('vi').includes(directMessageSearch.trim().toLocaleLowerCase('vi'))
     );
@@ -660,6 +800,13 @@ export default function MainLayout({ navigation, route }) {
 
     // Mở tab Bạn bè ngay trong khu vực chính, không thêm màn hình điều hướng.
     const handleShowFriends = () => {
+        if (isWideLayout) leaveCurrentVoice();
+        selectedServerId.current = null;
+        channelRequest.current += 1;
+        setSelectedChannel(null);
+        setChannelsLoading(false);
+        setServerMenuOpen(false);
+        setInviteModalVisible(false);
         setSelectedServer(null);
         setDirectMessageTab('friends');
         setSelectedDirectMessage(null);
@@ -669,6 +816,9 @@ export default function MainLayout({ navigation, route }) {
     const handleOpenDirectMessage = (friend) => {
         if (!currentUser) return;
         if (isWideLayout) {
+            leaveCurrentVoice();
+            selectedServerId.current = null;
+            channelRequest.current += 1;
             setSelectedServer(null);
             setSelectedDirectMessage(friend);
             setDirectMessageTab('chat');
@@ -689,6 +839,71 @@ export default function MainLayout({ navigation, route }) {
             </View>
         );
     }
+
+    // Dùng chung danh sách kênh cho cột bên trái và luồng điện thoại hiện có.
+    const serverChannelsPanel = selectedServer ? (
+        <View nativeID="server-channels-panel" accessibilityLabel="Danh sách kênh máy chủ" style={[styles.serverChannelPanel, isWideLayout && styles.serverChannelSidebar]}>
+            {isWideLayout ? (
+                <TouchableOpacity style={[styles.serverHeader, styles.serverChannelHeader]} onPress={() => setServerMenuOpen(previous => !previous)} accessibilityRole="button" accessibilityLabel={`Menu máy chủ ${selectedServer.name}`} accessibilityState={{ expanded: serverMenuOpen }}>
+                    <Text style={[styles.serverTitle, styles.serverChannelTitle]} numberOfLines={1}>{selectedServer.name}</Text>
+                    <Ionicons name={serverMenuOpen ? 'chevron-up' : 'chevron-down'} size={19} color="#dcddde" />
+                </TouchableOpacity>
+            ) : (
+                <View style={styles.serverHeader}>
+                    <Text style={styles.serverTitle}>{selectedServer.name}</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                        <TouchableOpacity onPress={() => navigation.navigate('ServerProfile', { server: selectedServer, currentUser })} style={{ marginRight: 15 }} accessibilityRole="button" accessibilityLabel="Hồ sơ nhóm">
+                            <Ionicons name="information-circle-outline" size={24} color="white" />
+                        </TouchableOpacity>
+                        {canCreateSelectedInviteLink && <TouchableOpacity onPress={handleGetInviteLink} style={{ marginRight: 15 }} accessibilityRole="button" accessibilityLabel="Lấy link mời">
+                            <Ionicons name="link" size={20} color="white" />
+                        </TouchableOpacity>}
+                    </View>
+                </View>
+            )}
+            <ScrollView style={styles.serverChannelList}>
+                {channelsLoading && <ActivityIndicator style={{ marginVertical: 16 }} size="small" color="#5865F2" accessibilityLabel="Đang tải danh sách kênh" />}
+                {!!channelsError && <View style={styles.channelError}>
+                    <Text style={styles.channelEmptyText}>{channelsError}</Text>
+                    <TouchableOpacity onPress={() => loadChannels(selectedServer.id)} accessibilityRole="button" accessibilityLabel="Tải lại danh sách kênh"><Text style={styles.channelRetryText}>Thử lại</Text></TouchableOpacity>
+                </View>}
+                <View style={styles.categoryHeader}>
+                    <Text style={styles.catText}>KÊNH CHAT</Text>
+                    <TouchableOpacity onPress={() => openCreateChannel('TEXT')} accessibilityRole="button" accessibilityLabel="Tạo kênh chat">
+                        <Ionicons name="add" size={18} color="#b9bbbe" />
+                    </TouchableOpacity>
+                </View>
+                {textChannels.map(channel => (
+                    <TouchableOpacity key={channel.id} style={[styles.channelItem, isWideLayout && String(selectedChannel?.id) === String(channel.id) && styles.selectedChannelItem]} onPress={() => handleJoinChannel(channel)} accessibilityRole="button" accessibilityLabel={`Kênh chat ${channel.name}`} accessibilityState={{ selected: String(selectedChannel?.id) === String(channel.id) }}>
+                        <Text style={styles.hash}>#</Text>
+                        <Text style={[styles.channelName, isWideLayout && styles.sidebarChannelName]} numberOfLines={1}>{channel.name}</Text>
+                    </TouchableOpacity>
+                ))}
+                {isWideLayout && !channelsLoading && !channelsError && !textChannels.length && <Text style={styles.channelEmptyText}>Chưa có kênh chat.</Text>}
+                <View style={[styles.categoryHeader, { marginTop: 20 }]}>
+                    <Text style={styles.catText}>KÊNH NHẠC</Text>
+                    <TouchableOpacity onPress={() => openCreateChannel('VOICE')} accessibilityRole="button" accessibilityLabel="Tạo kênh thoại">
+                        <Ionicons name="add" size={18} color="#b9bbbe" />
+                    </TouchableOpacity>
+                </View>
+                {voiceChannels.map(channel => (
+                    <View key={channel.id}>
+                        <TouchableOpacity style={[styles.channelItem, isWideLayout && String(selectedChannel?.id) === String(channel.id) && styles.selectedChannelItem]} onPress={() => handleJoinChannel(channel)} accessibilityRole="button" accessibilityLabel={`Kênh thoại ${channel.name}`} accessibilityState={{ selected: String(selectedChannel?.id) === String(channel.id) }}>
+                            <Ionicons name="volume-medium" size={20} color="#8e9297" style={{ marginRight: 6 }} />
+                            <Text style={[styles.channelName, isWideLayout && styles.sidebarChannelName]} numberOfLines={1}>{channel.name}</Text>
+                        </TouchableOpacity>
+                        {uniqueById(voiceStatus[channel.id]).map(user => (
+                            <View key={user.id} style={styles.userInChannelRow}>
+                                <Avatar uri={user.avatarUrl} name={user.username} size={20} style={{ marginRight: 8 }} />
+                                <Text style={[styles.userInChannelName, styles.voiceMemberName]} numberOfLines={1}>{user.username}</Text>
+                            </View>
+                        ))}
+                    </View>
+                ))}
+                {isWideLayout && !channelsLoading && !channelsError && !voiceChannels.length && <Text style={styles.channelEmptyText}>Chưa có kênh thoại.</Text>}
+            </ScrollView>
+        </View>
+    ) : null;
 
     return (
         <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
@@ -797,96 +1012,54 @@ export default function MainLayout({ navigation, route }) {
                     </View>
                 )}
 
+                {isWideLayout && selectedServer && serverChannelsPanel}
+
                 {/* --- CONTENT PHẢI --- */}
                 <View style={styles.contentArea}>
                     {selectedServer ? (
-                        <View style={{ flex: 1 }}>
-                            <View style={styles.serverHeader}>
-                                <Text style={styles.serverTitle}>{selectedServer.name}</Text>
-
-                                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                                    <TouchableOpacity
-                                        onPress={() => navigation.navigate('ServerProfile', {
-                                            server: selectedServer,
-                                            currentUser: currentUser
-                                        })}
-                                        style={{ marginRight: 15 }}
-                                    >
-                                        <Ionicons name="information-circle-outline" size={24} color="white" />
-                                    </TouchableOpacity>
-                                    {/* Nút Lấy Link (Chủ nhóm) */}
-                                    {((selectedServer.owner && String(selectedServer.owner.id) === String(currentUser.id)) ||
-                                        (selectedServer.ownerId === currentUser.id)) && (
-
-                                            <TouchableOpacity onPress={handleGetInviteLink} style={{ marginRight: 15 }}>
-                                                <Ionicons name="link" size={20} color="white" />
-                                            </TouchableOpacity>
-
-                                        )}
-
-                                    {/* Nút Mời bạn bè */}
-                                    {/* <TouchableOpacity onPress={openInviteModal}>
-                                        <Ionicons name="person-add" size={20} color="white" />
-                                    </TouchableOpacity> */}
-                                    {/* 👇 LOGIC MỚI: Chỉ hiện nút Link nếu là Chủ Nhóm */}
-                                    {/* Kiểm tra cả 2 trường hợp: owner là object hoặc ownerId là số (tùy backend trả về) */}
-                                    {/* {((selectedServer.owner && String(selectedServer.owner.id) === String(currentUser.id)) ||
-                                        (selectedServer.ownerId === currentUser.id)) && (
-
-                                            <TouchableOpacity onPress={handleGetInviteLink} style={{ marginRight: 15 }}>
-                                                <Ionicons name="link" size={20} color="white" />
-                                            </TouchableOpacity>
-
-                                        )}
-                                    {/* 👆 KẾT THÚC LOGIC ẨN/HIỆN */}
-
-                                    {/* <TouchableOpacity onPress={openInviteModal}>
-                                        <Ionicons name="person-add" size={20} color="white" />
-                                    </TouchableOpacity> */}
-                                </View>
+                        isWideLayout ? (selectedChannel?.type === 'TEXT' && currentUser ? (
+                            <ChatContent
+                                key={`channel:${currentUser.id}:${selectedServer.id}:${selectedChannel.id}`}
+                                embedded
+                                navigation={navigation}
+                                onOpenServerInfo={() => navigation.navigate('ServerProfile', { server: selectedServer, currentUser })}
+                                membersVisible={membersVisible}
+                                onToggleMembers={() => setMemberPanelOpen(!membersVisible)}
+                                route={{ params: {
+                                    myId: currentUser.id,
+                                    myUsername: currentUser.username,
+                                    myAvatarUrl: currentUser.avatarUrl,
+                                    channelId: selectedChannel.id,
+                                    channelName: selectedChannel.name,
+                                    type: 'CHANNEL',
+                                } }}
+                            />
+                        ) : selectedChannel?.type === 'VOICE' && String(embeddedVoiceChannelId) === String(selectedChannel.id) ? (
+                            <VoiceChannelContent
+                                key={`voice:${currentUser.id}:${selectedServer.id}:${selectedChannel.id}`}
+                                embedded
+                                navigation={navigation}
+                                membersVisible={membersVisible}
+                                onToggleMembers={() => setMemberPanelOpen(!membersVisible)}
+                                onLeave={() => {
+                                    setEmbeddedVoiceChannelId(null);
+                                    setSelectedChannel(textChannels[0] || null);
+                                }}
+                                route={{ params: {
+                                    channelId: selectedChannel.id,
+                                    channelName: selectedChannel.name,
+                                    serverId: selectedServer.id,
+                                    currentUser,
+                                } }}
+                            />
+                        ) : (
+                            <View style={styles.serverMainPlaceholder}>
+                                <Ionicons name="chatbubbles-outline" size={48} color="#72767d" />
+                                <Text style={styles.serverMainTitle}>{selectedServer.name}</Text>
+                                <Text style={styles.serverMainDescription}>{channelsLoading ? 'Đang tải danh sách kênh...' : channelsError || (channels.length ? 'Chọn một kênh ở cột bên trái để mở trò chuyện.' : 'Máy chủ chưa có kênh nào.')}</Text>
+                                {!channelsLoading && !channelsError && !channels.length && <TouchableOpacity onPress={() => openCreateChannel('TEXT')} style={styles.createFirstChannelButton} accessibilityRole="button" accessibilityLabel="Tạo kênh đầu tiên"><Text style={styles.createFirstChannelText}>Tạo kênh</Text></TouchableOpacity>}
                             </View>
-
-                            <ScrollView style={{ padding: 10 }}>
-                                <View style={styles.categoryHeader}>
-                                    <Text style={styles.catText}>KÊNH CHAT</Text>
-                                    <TouchableOpacity onPress={() => openCreateChannel('TEXT')}>
-                                        <Ionicons name="add" size={18} color="#b9bbbe" />
-                                    </TouchableOpacity>
-                                </View>
-                                {textChannels.map(c => (
-                                    <TouchableOpacity key={c.id} style={styles.channelItem} onPress={() => handleJoinChannel(c)}>
-                                        <Text style={styles.hash}>#</Text>
-                                        <Text style={styles.channelName}>{c.name}</Text>
-                                    </TouchableOpacity>
-                                ))}
-
-                                <View style={[styles.categoryHeader, { marginTop: 20 }]}>
-                                    <Text style={styles.catText}>KÊNH NHẠC</Text>
-                                    <TouchableOpacity onPress={() => openCreateChannel('VOICE')}>
-                                        <Ionicons name="add" size={18} color="#b9bbbe" />
-                                    </TouchableOpacity>
-                                </View>
-                                {voiceChannels.map(channel => (
-                                    <View key={channel.id}>
-                                        <TouchableOpacity style={styles.channelItem} onPress={() => handleJoinChannel(channel)}>
-                                            <Ionicons name="volume-medium" size={20} color="#8e9297" />
-                                            <Text style={styles.channelName}>{channel.name}</Text>
-                                        </TouchableOpacity>
-
-                                        {/* 👇 HIỂN THỊ THÀNH VIÊN ĐANG Ở TRONG KÊNH */}
-                                        {voiceStatus[channel.id] && voiceStatus[channel.id].map(user => (
-                                            <View key={user.id} style={styles.userInChannelRow}>
-                                                <Image
-                                                    source={{ uri: user.avatarUrl ? (BASE_URL_IMG + user.avatarUrl) : 'https://via.placeholder.com/100' }}
-                                                    style={styles.smallAvatar}
-                                                />
-                                                <Text style={styles.userInChannelName}>{user.username}</Text>
-                                            </View>
-                                        ))}
-                                    </View>
-                                ))}
-                            </ScrollView>
-                        </View>
+                        )) : serverChannelsPanel
                     ) : (
                         <>
                         <View nativeID="friends-panel" accessibilityLabel="Khu vực Bạn bè" style={[styles.friendsPanel, isWideLayout && directMessageTab !== 'friends' && styles.hiddenPanel]}>
@@ -916,7 +1089,36 @@ export default function MainLayout({ navigation, route }) {
                         </>
                     )}
                 </View>
+                {isWideLayout && selectedServer && membersVisible && <ServerMemberList
+                    key={String(selectedServer.id)}
+                    server={selectedServer}
+                    currentUser={currentUser}
+                    loading={membersLoading}
+                    error={membersError}
+                    onRefresh={refreshSelectedServer}
+                    onClose={() => setMemberPanelOpen(false)}
+                />}
+                {isWideLayout && selectedServer && serverMenuOpen && <View style={styles.serverMenuOverlay} pointerEvents="box-none">
+                    <TouchableOpacity style={StyleSheet.absoluteFillObject} activeOpacity={1} onPress={() => setServerMenuOpen(false)} accessibilityRole="button" accessibilityLabel="Đóng menu máy chủ" />
+                    <View style={styles.serverDropdown} accessibilityLabel="Menu quản lý máy chủ">
+                        <TouchableOpacity style={styles.serverMenuItem} onPress={() => { setServerMenuOpen(false); navigation.navigate('ServerProfile', { server: selectedServer, currentUser }); }} accessibilityRole="button" accessibilityLabel="Thông tin và hồ sơ nhóm">
+                            <Ionicons name="information-circle-outline" size={19} color="#b9bbbe" /><Text style={styles.serverMenuText}>Hồ sơ nhóm</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity style={styles.serverMenuItem} onPress={() => { setServerMenuOpen(false); setInviteModalVisible(true); }} accessibilityRole="button" accessibilityLabel="Mời bạn bè vào máy chủ">
+                            <Ionicons name="person-add-outline" size={19} color="#b9bbbe" /><Text style={styles.serverMenuText}>Mời bạn bè</Text>
+                        </TouchableOpacity>
+                        {canCreateSelectedInviteLink && <TouchableOpacity style={styles.serverMenuItem} onPress={() => { setServerMenuOpen(false); handleGetInviteLink(); }} accessibilityRole="button" accessibilityLabel="Lấy link mời máy chủ">
+                            <Ionicons name="link-outline" size={19} color="#b9bbbe" /><Text style={styles.serverMenuText}>Lấy link mời</Text>
+                        </TouchableOpacity>}
+                        <View style={styles.serverMenuDivider} />
+                        <TouchableOpacity style={[styles.serverMenuItem, isLeavingServer && styles.serverMenuDisabled]} disabled={isLeavingServer} onPress={() => { setServerMenuOpen(false); if (isSelectedServerOwner) handleDeleteServer(); else handleLeaveServer(); }} accessibilityRole="button" accessibilityLabel={isSelectedServerOwner ? 'Giải tán nhóm' : 'Rời nhóm'}>
+                            <Ionicons name={isSelectedServerOwner ? 'trash-outline' : 'log-out-outline'} size={19} color="#ed4245" /><Text style={[styles.serverMenuText, styles.serverMenuDanger]}>{isSelectedServerOwner ? 'Giải tán nhóm' : 'Rời nhóm'}</Text>
+                        </TouchableOpacity>
+                    </View>
+                </View>}
             </View>
+
+            {selectedServer && <MemberSelectionModal key={String(selectedServer.id)} serverId={selectedServer.id} visible={inviteModalVisible} onClose={() => setInviteModalVisible(false)} onMemberInvited={refreshSelectedServer} />}
 
             {/* MODAL TẠO SERVER */}
             <Modal transparent={true} visible={createServerVisible} animationType="fade" onRequestClose={() => setCreateServerVisible(false)}>
@@ -982,7 +1184,7 @@ export default function MainLayout({ navigation, route }) {
             <Modal transparent visible={!!incomingCall} animationType="fade" onRequestClose={rejectIncomingCall}>
                 <View style={styles.modalOverlay}>
                     <View style={styles.modalView}>
-                        <Text style={styles.modalTitle}>Cuộc gọi video đến</Text>
+                        <Text style={styles.modalTitle}>{incomingCall?.callType === 'audio' ? 'Cuộc gọi thoại đến' : 'Cuộc gọi video đến'}</Text>
                         <View style={{ alignItems: 'center', marginBottom: 20 }}>
                             <Avatar uri={incomingCall?.fromAvatarUrl} name={incomingCall?.fromUsername} size={76} />
                             <Text style={{ color: 'white', fontSize: 18, fontWeight: '700', marginTop: 12 }}>
@@ -1010,7 +1212,7 @@ export default function MainLayout({ navigation, route }) {
 
                         <Text style={styles.label}>LINK MỜI (Tự động hết hạn)</Text>
                         <View style={styles.inviteLinkContainer}>
-                            <Text style={styles.inviteLinkText} numberOfLines={1}>
+                            <Text selectable style={styles.inviteLinkText} numberOfLines={2}>
                                 {inviteLink}
                             </Text>
                         </View>
@@ -1019,12 +1221,11 @@ export default function MainLayout({ navigation, route }) {
                             style={styles.copyButton}
                             onPress={async () => {
                                 // 👇 THAY THẾ LOGIC CŨ BẰNG HÀM SAO CHÉP THỰC TẾ
-                                await Clipboard.setStringAsync(inviteLink);
-
-                                Alert.alert("Thành công", `Đã sao chép link: ${inviteLink}`);
-
-                                // Tùy chọn: Đóng modal sau khi sao chép
-                                setInviteLink(null);
+                                try {
+                                    await Clipboard.setStringAsync(inviteLink);
+                                    setInviteLink(null);
+                                    showNotice('Đã sao chép link mời', 'Gửi link này cho bạn bè để họ mở màn hình tham gia máy chủ.');
+                                } catch { showNotice('Không thể sao chép', 'Hãy chọn và sao chép link trong ô phía trên.'); }
                             }}
                         >
                             <Ionicons name="copy" size={20} color="white" style={{ marginRight: 10 }} />
@@ -1044,6 +1245,30 @@ export default function MainLayout({ navigation, route }) {
 
 const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#202124' },
+    // Cột kênh máy chủ chỉ tách riêng trên màn hình rộng.
+    serverChannelPanel: { flex: 1, minHeight: 0, minWidth: 0 },
+    serverChannelSidebar: { flexBasis: 240, flexGrow: 0, flexShrink: 0, width: 240, backgroundColor: '#2f3136', borderRightWidth: 1, borderRightColor: '#202225' },
+    serverChannelHeader: { backgroundColor: '#2f3136', borderBottomColor: '#202225' },
+    serverChannelTitle: { flex: 1, minWidth: 0, marginRight: 8 },
+    serverChannelList: { flex: 1, padding: 10 },
+    selectedChannelItem: { backgroundColor: '#393c43' },
+    sidebarChannelName: { flex: 1, minWidth: 0, fontSize: 14, color: '#dcddde' },
+    voiceMemberName: { flex: 1, minWidth: 0 },
+    channelEmptyText: { color: '#8e9297', fontSize: 12, lineHeight: 18, paddingVertical: 8, paddingHorizontal: 5 },
+    channelError: { paddingVertical: 8 },
+    channelRetryText: { color: '#8ea1e1', fontSize: 12, padding: 5 },
+    serverMainPlaceholder: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 14, backgroundColor: '#36393f' },
+    serverMainTitle: { color: '#fff', fontSize: 22, fontWeight: 'bold', textAlign: 'center' },
+    serverMainDescription: { color: '#b9bbbe', fontSize: 14, lineHeight: 22, textAlign: 'center', maxWidth: 420 },
+    createFirstChannelButton: { backgroundColor: '#5865F2', paddingHorizontal: 18, paddingVertical: 11, borderRadius: 4 },
+    createFirstChannelText: { color: '#fff', fontSize: 14, fontWeight: '600' },
+    serverMenuOverlay: { ...StyleSheet.absoluteFillObject, zIndex: 20 },
+    serverDropdown: { position: 'absolute', top: 54, left: 80, width: 224, padding: 6, backgroundColor: '#202225', borderWidth: 1, borderColor: '#18191c', borderRadius: 7 },
+    serverMenuItem: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 42, paddingHorizontal: 10, borderRadius: 4 },
+    serverMenuText: { flex: 1, color: '#dcddde', fontSize: 13 },
+    serverMenuDivider: { height: 1, backgroundColor: '#36393f', marginVertical: 5 },
+    serverMenuDanger: { color: '#ed4245' },
+    serverMenuDisabled: { opacity: 0.45 },
 
     // Cột tin nhắn trực tiếp trên màn hình từ 900px.
     directMessageSidebar: { width: 240, flexShrink: 0, minHeight: 0, backgroundColor: '#2f3136', borderRightWidth: 1, borderRightColor: '#202225' },

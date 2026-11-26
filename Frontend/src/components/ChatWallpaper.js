@@ -1,10 +1,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Image, Modal, Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { notify } from '../utils/notifications';
 
-const notifyError = (message) => Platform.OS === 'web' ? window.alert(message) : Alert.alert('Ảnh nền trò chuyện', message);
+const notifyError = message => notify('Ảnh nền trò chuyện', message, { type: 'error' });
+const fileSystem = Platform.OS === 'web' ? null : require('expo-file-system/legacy');
 
 export function useChatWallpaper({ myId, channelId, friendId, isChannelMode }) {
     const scope = isChannelMode ? `channel:${channelId}` : `private:${friendId}`;
@@ -12,6 +14,13 @@ export function useChatWallpaper({ myId, channelId, friendId, isChannelMode }) {
     const [wallpapers, setWallpapers] = useState({});
     const [openKey, setOpenKey] = useState(null);
     const [busy, setBusy] = useState(false);
+    const busyRef = useRef(false);
+    const alive = useRef(false);
+    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+    const directory = fileSystem?.documentDirectory ? `${fileSystem.documentDirectory}chat-wallpapers/` : null;
+    const removeOldFile = async value => {
+        if (directory && value?.startsWith(directory)) await fileSystem.deleteAsync(value, { idempotent: true });
+    };
     const uri = wallpapers[storageKey] || null;
     const open = openKey === storageKey;
     const setOpen = value => setOpenKey(value ? storageKey : null);
@@ -27,39 +36,55 @@ export function useChatWallpaper({ myId, channelId, friendId, isChannelMode }) {
     }, [storageKey]);
 
     const choose = async () => {
-        if (busy) return;
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusy(true);
+        let copiedUri;
         try {
+            if (Platform.OS !== 'web') {
+                const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+                if (!permission.granted && permission.status !== 'granted') { notifyError('Cần cấp quyền truy cập ảnh để chọn ảnh nền.'); return; }
+            }
             const result = await ImagePicker.launchImageLibraryAsync({
                 mediaTypes: ['images'], allowsMultipleSelection: false,
-                allowsEditing: false, quality: 0.65, base64: true,
+                allowsEditing: false, quality: 0.65, base64: Platform.OS === 'web',
             });
             if (result.canceled) return;
             const asset = result.assets[0];
-            if (!asset.base64) throw new Error('missing image data');
-            // Store the image itself so it survives temporary picker URLs and app restarts.
-            const nextUri = `data:${asset.mimeType || 'image/jpeg'};base64,${asset.base64}`;
-            if (nextUri.length > 4 * 1024 * 1024) {
-                notifyError('Ảnh quá lớn. Vui lòng chọn ảnh nhỏ hơn 3 MB.');
-                return;
+            let nextUri;
+            if (Platform.OS === 'web') {
+                if (!asset.base64) throw new Error('missing image data');
+                nextUri = `data:${asset.mimeType || 'image/jpeg'};base64,${asset.base64}`;
+                if (nextUri.length > 4 * 1024 * 1024) { notifyError('Ảnh quá lớn. Vui lòng chọn ảnh nhỏ hơn 3 MB.'); return; }
+            } else {
+                if (!directory || !asset.uri) throw new Error('missing local image');
+                await fileSystem.makeDirectoryAsync(directory, { intermediates: true });
+                copiedUri = `${directory}${encodeURIComponent(`${myId}-${scope}`)}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
+                await fileSystem.copyAsync({ from: asset.uri, to: copiedUri });
+                nextUri = copiedUri;
             }
+            const previous = await AsyncStorage.getItem(storageKey).catch(() => null);
             await AsyncStorage.setItem(storageKey, nextUri);
-            setWallpapers(previous => ({ ...previous, [storageKey]: nextUri }));
-            setOpen(false);
+            copiedUri = null;
+            if (alive.current) { setWallpapers(previous => ({ ...previous, [storageKey]: nextUri })); setOpen(false); }
+            await removeOldFile(previous).catch(() => {});
         } catch {
+            if (copiedUri) await removeOldFile(copiedUri).catch(() => {});
             notifyError('Không thể lưu ảnh nền. Vui lòng kiểm tra quyền truy cập ảnh hoặc chọn ảnh nhỏ hơn.');
-        } finally { setBusy(false); }
+        } finally { busyRef.current = false; if (alive.current) setBusy(false); }
     };
 
     const reset = async () => {
-        if (busy) return;
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusy(true);
         try {
+            const previous = await AsyncStorage.getItem(storageKey).catch(() => null);
             await AsyncStorage.removeItem(storageKey);
-            setWallpapers(previous => ({ ...previous, [storageKey]: null }));
-            setOpen(false);
+            if (alive.current) { setWallpapers(previous => ({ ...previous, [storageKey]: null })); setOpen(false); }
+            await removeOldFile(previous).catch(() => {});
         } catch { notifyError('Không thể đặt lại ảnh nền. Vui lòng thử lại.'); }
-        finally { setBusy(false); }
+        finally { busyRef.current = false; if (alive.current) setBusy(false); }
     };
 
     return { uri, open, setOpen, busy, choose, reset };

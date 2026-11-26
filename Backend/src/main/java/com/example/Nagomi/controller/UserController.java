@@ -25,6 +25,7 @@ import org.mindrot.jbcrypt.BCrypt;
 @RequestMapping("/api/users") // <-- Khớp với đường dẫn Frontend gọi
 @CrossOrigin
 public class UserController {
+    private final Map<Long, String> publishedStatuses = new HashMap<>();
 
     @Autowired
     private FriendRequestRepository friendRequestRepository;
@@ -80,14 +81,20 @@ public class UserController {
         synchronized (voiceService) {
             String effectiveStatus = "OFFLINE".equals(status) && voiceService.isInVoiceChannel(userId) ? "ONLINE" : status;
             return userRepo.findById(userId).map(user -> {
-                user.setStatus(effectiveStatus);
-                userRepo.save(user);
+                if (!effectiveStatus.equals(user.getStatus())) {
+                    user.setStatus(effectiveStatus);
+                    userRepo.save(user);
+                }
+                if (effectiveStatus.equals(publishedStatuses.get(userId))) {
+                    return ResponseEntity.ok("Đã cập nhật trạng thái: " + effectiveStatus);
+                }
                 Map<String, Object> presence = new HashMap<>();
                 presence.put("id", user.getId());
                 presence.put("username", user.getUsername());
                 presence.put("avatarUrl", user.getAvatarUrl());
                 presence.put("status", user.getStatus());
                 messagingTemplate.convertAndSend("/topic/status", (Object) presence);
+                publishedStatuses.put(userId, effectiveStatus);
                 return ResponseEntity.ok("Đã cập nhật trạng thái: " + effectiveStatus);
             }).orElse(ResponseEntity.notFound().build());
         }

@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useState } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
@@ -15,7 +16,7 @@ export default function EditProfileScreen({ navigation, route }) {
     // Hàm hiển thị thông báo dùng chung
     const showNotify = (title, message, onPressOk) => {
         if (Platform.OS === 'web') {
-            alert(`${title}: ${message}`);
+            showNotice('Thông báo', `${title}: ${message}`);
             if (onPressOk) onPressOk();
         } else {
             Alert.alert(title, message, [{ text: "OK", onPress: onPressOk }]);

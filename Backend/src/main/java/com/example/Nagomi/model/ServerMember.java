@@ -12,6 +12,8 @@ public class ServerMember {
     private User user;
 
     private String role; // "OWNER", "MEMBER"
+    // Null giữ hành vi cũ cho quản trị viên; chủ nhóm có thể cấp/thu hồi riêng quyền tạo link.
+    private Boolean canCreateInviteLink;
 
     private LocalDateTime joinedAt = LocalDateTime.now();
 }

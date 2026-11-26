@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import { createAudioPlayer, RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync, useAudioRecorder } from 'expo-audio';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
@@ -25,6 +26,8 @@ import SockJS from 'sockjs-client';
 import { Stomp } from 'stompjs/lib/stomp';
 import UserService from '../services/UserService';
 import Avatar from '../components/Avatar';
+import ForwardMessageModal from '../components/ForwardMessageModal';
+import EmojiPicker from '../components/EmojiPicker';
 import { ChatWallpaper, WallpaperSettings, useChatWallpaper } from '../components/ChatWallpaper';
 import { BASE_URL_IMG, SOCKET_URL } from '../utils/constants';
 // Kích hoạt LayoutAnimation cho Android
@@ -71,17 +74,18 @@ export default function ChatScreen({ route, navigation }) {
 }
 
 // Dùng chung logic chat cho màn hình riêng và khung chat nhúng trong MainLayout.
-export function ChatContent({ route, navigation, embedded = false, friendStatus = 'OFFLINE' }) {
-    const { myId, friendId, friendUsername, friendAvatarUrl, type, channelId } = route.params;
+export function ChatContent({ route, navigation, embedded = false, friendStatus = 'OFFLINE', onOpenServerInfo, onToggleMembers, membersVisible = false }) {
+    const { myId, friendId, friendUsername, friendAvatarUrl, type, channelId, channelName } = route.params;
     const isChannelMode = type === 'CHANNEL';
     const { width, height } = useWindowDimensions();
     const insets = useSafeAreaInsets();
     const wallpaper = useChatWallpaper({ myId, channelId, friendId, isChannelMode });
     const isWideLayout = !embedded && width >= 1000;
-    const conversationName = friendUsername || (isChannelMode ? 'Kênh trò chuyện' : 'Tin nhắn');
+    const conversationName = isChannelMode ? (channelName || friendUsername || 'Kênh trò chuyện') : (friendUsername || 'Tin nhắn');
     const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
     const [messageActions, setMessageActions] = useState([]);
     const [messageActionsTitle, setMessageActionsTitle] = useState('');
+    const [contextPoint, setContextPoint] = useState(null);
     const [isRecordingBusy, setIsRecordingBusy] = useState(false);
 
     const [recording, setRecording] = useState(null);
@@ -97,6 +101,12 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
 
     const [messages, setMessages] = useState([]);
     const [input, setInput] = useState('');
+    const [emojiOpen, setEmojiOpen] = useState(false);
+    const inputRef = useRef(null);
+    const inputSelection = useRef({ start: 0, end: 0 });
+    const [forcedSelection, setForcedSelection] = useState(undefined);
+    const deletingMessages = useRef(new Set());
+    const deletedMessageIds = useRef(new Set());
     const [inputHeight, setInputHeight] = useState(44);
     const [isUploading, setIsUploading] = useState(false);
 
@@ -105,11 +115,13 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
 
     const [selectedMessageId, setSelectedMessageId] = useState(null);
     const [replyToMessage, setReplyToMessage] = useState(null);
+    const [forwardMessage, setForwardMessage] = useState(null);
+    const messagePreview = message => message?.type === 'TEXT' ? message.content : ({ IMAGE: 'Ảnh', FILE: 'Tệp đính kèm', VOICE: 'Tin nhắn thoại' }[message?.type] || 'Tin nhắn không còn trong lịch sử');
+    const messageAuthor = message => String(message?.senderId ?? message?.sender?.id) === String(myId) ? 'Bạn' : message?.sender?.username || friendUsername || 'Thành viên';
     const [editingMessage, setEditingMessage] = useState(null);
     const [editDraft, setEditDraft] = useState('');
     const [searchOpen, setSearchOpen] = useState(false);
     const [searchText, setSearchText] = useState('');
-    const [showPinnedOnly, setShowPinnedOnly] = useState(false);
     const [myIdentity, setMyIdentity] = useState({ username: route.params.myUsername || 'Bạn', avatarUrl: route.params.myAvatarUrl });
     const [profileOpen, setProfileOpen] = useState(false);
     const [profileData, setProfileData] = useState(null);
@@ -162,28 +174,29 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
         return () => { show.remove(); hide.remove(); };
     }, []);
 
-    const startVideoCall = async () => {
+    const startVideoCall = async (callType = 'video') => {
+        const notifyCall = (title, message) => Platform.OS === 'web' ? showNotice('Thông báo', `${title}: ${message}`) : showNotice(title, message);
         const client = global.stompClient;
         if (!client?.connected) {
-            Alert.alert('Chưa kết nối', 'Kết nối chat chưa sẵn sàng. Vui lòng thử lại.');
+            notifyCall('Chưa kết nối', 'Kết nối chat chưa sẵn sàng. Vui lòng thử lại.');
             return;
         }
         if (global.activeVideoCall || global.inVoiceChannel) {
-            Alert.alert('Đang bận', 'Hãy kết thúc cuộc gọi hoặc rời kênh thoại trước khi gọi video.');
+            notifyCall('Đang bận', 'Hãy kết thúc cuộc gọi hoặc rời kênh thoại trước khi gọi.');
             return;
         }
         const myUsername = route.params?.myUsername || await AsyncStorage.getItem('username');
+        if (!isMounted.current) return;
+        if (!client.connected || global.activeVideoCall || global.inVoiceChannel) {
+            notifyCall('Không thể gọi', 'Kết nối đã thay đổi hoặc bạn đang có cuộc gọi khác. Vui lòng thử lại.');
+            return;
+        }
         global.activeVideoCall = { friendId, status: 'calling' };
-        client.send('/app/call.signal', {}, JSON.stringify({
-            type: 'CALL_REQUEST',
-            fromUserId: myId,
-            toUserId: friendId,
-            fromUsername: myUsername,
-            fromAvatarUrl: await AsyncStorage.getItem('avatarUrl'),
-        }));
         navigation.navigate('VideoCall', {
+            callType,
             myId,
             myUsername,
+            myAvatarUrl: myIdentity.avatarUrl,
             friendId,
             friendUsername,
             friendAvatarUrl,
@@ -227,6 +240,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
     //     }
     // }, [messages]);
     const appendMessage = (newMsg) => setMessages((prev) => {
+        if (deletedMessageIds.current.has(String(newMsg.id))) return prev;
         if (prev.some(message => String(message.id) === String(newMsg.id))) return prev;
         const list = [...prev, newMsg];
         // Sắp xếp theo ID để đảm bảo thứ tự đúng
@@ -235,7 +249,11 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
 
     const applyMessageEvent = (event) => {
         if (event.action === 'DELETE') {
+            deletedMessageIds.current.add(String(event.id));
             setMessages(previous => previous.filter(message => String(message.id) !== String(event.id)));
+            setReplyToMessage(previous => String(previous?.id) === String(event.id) ? null : previous);
+            setForwardMessage(previous => String(previous?.id) === String(event.id) ? null : previous);
+            setEditingMessage(previous => String(previous?.id) === String(event.id) ? null : previous);
         } else if (event.action === 'UPDATE' && event.message) {
             setMessages(previous => previous.map(message => String(message.id) === String(event.message.id) ? event.message : message));
         } else {
@@ -264,7 +282,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                 history = await UserService.getChatHistory(Number(myId), Number(friendId));
             }
             if (isMounted.current && history && Array.isArray(history)) {
-                const finalHistory = history.sort((a, b) => (b.id || 0) - (a.id || 0));
+                const finalHistory = history.filter(message => !deletedMessageIds.current.has(String(message.id))).sort((a, b) => (b.id || 0) - (a.id || 0));
 
                 setMessages(finalHistory);
                 // setMessages(history.sort((a, b) => (a.id || Infinity) - (b.id || Infinity)));
@@ -309,8 +327,8 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
         if (!content || (msgType === 'TEXT' && !content.trim())) return;
         if (!stompClient.current?.connected) {
             const message = 'Kết nối chat chưa sẵn sàng. Nội dung của bạn vẫn được giữ lại.';
-            if (Platform.OS === 'web') window.alert(message);
-            else Alert.alert('Chưa kết nối', message);
+            if (Platform.OS === 'web') showNotice('Thông báo', message);
+            else showNotice('Chưa kết nối', message);
             return;
         }
 
@@ -335,7 +353,8 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
             setSelectedMessageId(null);
         }
     };
-    const handleLongPress = (item) => {
+    const handleLongPress = (item, point = null) => {
+        setContextPoint(point);
         Keyboard.dismiss();
         setSelectedMessageId(null);
         const senderId = item.senderId || item.sender?.id;
@@ -343,10 +362,10 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
         const actions = [{ text: 'Đóng', style: 'cancel' }];
         if (item.type === 'TEXT') actions.unshift({ text: 'Sao chép', onPress: () => handleCopyMessage(item.content) });
         actions.unshift({ text: 'Trả lời', onPress: () => setReplyToMessage(item) });
+        actions.unshift({ text: 'Chuyển tiếp', onPress: () => setForwardMessage(item) });
         if (!embedded) actions.unshift({ text: 'Thả cảm xúc', onPress: () => chooseReaction(item) });
         if (isMine && item.type === 'TEXT') actions.unshift({ text: 'Chỉnh sửa', onPress: () => { setEditingMessage(item); setEditDraft(item.content); } });
-        if (isMine) actions.unshift({ text: item.pinned ? 'Bỏ ghim' : 'Ghim', onPress: () => updatePinned(item) });
-        if (isMine) actions.unshift({ text: 'Xóa', style: 'destructive', onPress: () => deleteMessage(item) });
+        if (isMine) actions.unshift({ text: deletingMessages.current.has(String(item.id)) ? 'Đang xóa...' : 'Xóa', disabled: deletingMessages.current.has(String(item.id)), style: 'destructive', onPress: () => deleteMessage(item) });
         setMessageActionsTitle('Tùy chọn tin nhắn');
         setMessageActions(actions);
     };
@@ -359,17 +378,33 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
         ]);
     };
     const runMessageAction = async (action) => {
-        try { await action(); } catch (error) { Alert.alert('Lỗi', String(error.response?.data || error)); }
+        try { await action(); } catch (error) { showNotice('Lỗi', String(error.response?.data || error)); }
     };
-    const updatePinned = (message) => runMessageAction(() => UserService.toggleMessagePin(message.id, isChannelMode));
     const deleteMessage = (message) => {
+        if (String(message.senderId ?? message.sender?.id) !== String(myId) || deletingMessages.current.has(String(message.id))) return;
+        const remove = async () => {
+            const key = String(message.id);
+            if (!isMounted.current || deletingMessages.current.has(key)) return;
+            deletingMessages.current.add(key);
+            try {
+                await UserService.deleteMessage(message.id, isChannelMode);
+                if (isMounted.current) applyMessageEvent({ action: 'DELETE', id: message.id });
+            } catch (error) {
+                if (!isMounted.current) return;
+                const detail = String(error.response?.data || 'Không thể xóa tin nhắn. Vui lòng thử lại.');
+                if (Platform.OS === 'web') showNotice('Thông báo', detail);
+                else showNotice('Không thể xóa', detail);
+            } finally {
+                deletingMessages.current.delete(key);
+            }
+        };
         if (Platform.OS === 'web') {
-            if (window.confirm('Bạn muốn xóa tin nhắn này?')) runMessageAction(() => UserService.deleteMessage(message.id, isChannelMode));
+            if (window.confirm('Bạn muốn xóa tin nhắn này? Không thể hoàn tác thao tác này.')) remove();
             return;
         }
         Alert.alert('Xóa tin nhắn', 'Bạn muốn xóa tin nhắn này?', [
             { text: 'Hủy', style: 'cancel' },
-            { text: 'Xóa', style: 'destructive', onPress: () => runMessageAction(() => UserService.deleteMessage(message.id, isChannelMode)) }
+            { text: 'Xóa', style: 'destructive', onPress: remove }
         ]);
     };
     const saveEditedMessage = async () => {
@@ -377,7 +412,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
         try {
             await UserService.editMessage(editingMessage.id, editDraft.trim(), isChannelMode);
             setEditingMessage(null);
-        } catch (error) { Alert.alert('Lỗi', String(error.response?.data || error)); }
+        } catch (error) { showNotice('Lỗi', String(error.response?.data || error)); }
     };
     const readReactions = (raw) => {
         try { return typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {}); }
@@ -387,7 +422,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
     const pickImage = async () => {
         try {
             const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-            if (status !== 'granted') return alert('Cần quyền truy cập ảnh!');
+            if (status !== 'granted') return showNotice('Thông báo', 'Cần quyền truy cập ảnh!');
 
             let result = await ImagePicker.launchImageLibraryAsync({
                 mediaTypes: ['images'],
@@ -416,7 +451,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
     const takePhoto = async () => {
         try {
             const { status } = await ImagePicker.requestCameraPermissionsAsync();
-            if (status !== 'granted') return alert('Cần quyền Camera!');
+            if (status !== 'granted') return showNotice('Thông báo', 'Cần quyền Camera!');
 
             let result = await ImagePicker.launchCameraAsync({
                 mediaTypes: ['images'],
@@ -459,7 +494,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                 if (!isMounted.current) return;
                 audioRecorder.record();
                 setRecording(audioRecorder); setIsRecording(true); startTimer();
-            } else alert('Cần quyền Micro');
+            } else showNotice('Thông báo', 'Cần quyền Micro');
         } catch (err) { console.error(err); }
         finally { setIsRecordingBusy(false); }
     };
@@ -472,7 +507,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
             await recording.stop();
             if (recording.uri) await handleUpload(recording.uri, 'VOICE', 'audio/m4a', `voice_${new Date().getTime()}.m4a`, recordingDuration);
         } catch (error) {
-            Alert.alert('Lỗi ghi âm', 'Không thể lưu tin nhắn thoại.');
+            showNotice('Lỗi ghi âm', 'Không thể lưu tin nhắn thoại.');
         } finally {
             stopTimer(); setIsRecording(false); setRecording(null); setRecordingDuration(0);
             setIsRecordingBusy(false);
@@ -541,7 +576,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
 
         } catch (error) {
             console.error("Lỗi phát nhạc:", error);
-            Alert.alert("Lỗi", "Không thể phát tin nhắn này.");
+            showNotice("Lỗi", "Không thể phát tin nhắn này.");
             // Reset trạng thái nếu lỗi
             setIsPlaying(false);
             setCurrentPlayingId(null);
@@ -555,7 +590,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
         if (!isMounted.current) return;
         setIsUploading(false);
         if (serverPath) sendMessage(serverPath, typeMsg, duration);
-        else alert("Lỗi upload file");
+        else showNotice('Thông báo', "Lỗi upload file");
     };
     const toggleMenu = () => {
         if (!menuOpen) Keyboard.dismiss();
@@ -595,14 +630,17 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                 {showTimestamp && (
                     <View style={[styles.timestampContainer, embedded && styles.embeddedDateDivider]}>
                         {embedded && <View style={styles.embeddedDateLine} />}
-                        <Text style={[styles.timestampText, embedded && styles.embeddedDateLabel]}>{embedded ? (isToday ? 'Hôm nay' : messageDate.toLocaleDateString('vi-VN')) : formatMessageDate(item.timestamp)}</Text>
+                        <Text testID="message-date" style={[styles.timestampText, embedded && styles.embeddedDateLabel]}>{embedded ? (isToday ? 'Hôm nay' : messageDate.toLocaleDateString('vi-VN')) : formatMessageDate(item.timestamp)}</Text>
                         {embedded && <View style={styles.embeddedDateLine} />}
                     </View>
                 )}
-                <View style={[styles.msgRow, embedded ? [styles.embeddedMessageRow, isMyMessage && styles.embeddedOwnMessageRow] : isMyMessage ? { justifyContent: 'flex-end' } : { justifyContent: 'flex-start' }]}>
-                    {embedded && <Avatar uri={authorAvatar} name={authorName} size={40} />}
+                <View testID={isMyMessage ? 'message-row-own' : 'message-row-peer'} {...(Platform.OS === 'web' ? { onContextMenu: event => {
+                    event.preventDefault(); event.stopPropagation();
+                    handleLongPress(item, { x: event.nativeEvent?.clientX ?? event.clientX ?? 16, y: event.nativeEvent?.clientY ?? event.clientY ?? 16 });
+                } } : {})} style={[styles.msgRow, embedded ? [styles.embeddedMessageRow, isMyMessage && styles.embeddedOwnMessageRow] : isMyMessage ? { justifyContent: 'flex-end' } : { justifyContent: 'flex-start' }]}>
+                    {embedded && <View testID="message-avatar" style={styles.embeddedAvatar}><Avatar uri={authorAvatar} name={authorName} size={40} /></View>}
                     <View style={embedded ? [styles.embeddedMessageBody, isMyMessage && styles.embeddedOwnMessageBody] : { maxWidth: '80%' }}>
-                        {embedded && <View style={[styles.embeddedMessageMeta, isMyMessage && styles.embeddedOwnMessageMeta]}>
+                        {embedded && <View testID="message-meta" style={[styles.embeddedMessageMeta, isMyMessage && styles.embeddedOwnMessageMeta, !!wallpaper.uri && styles.wallpaperMessageMeta]}>
                             <Text style={[styles.embeddedAuthorName, { color: isMyMessage ? '#8ea1e1' : '#b7c6f5' }]} numberOfLines={1}>{authorName || 'Thành viên'}</Text>
                             <Text style={styles.embeddedMessageTime}>{isToday ? 'Hôm nay' : messageDate.toLocaleDateString('vi-VN')} lúc {messageTime}</Text>
                         </View>}
@@ -613,15 +651,14 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                             </Text>
                         )}
                         <TouchableOpacity style={embedded && styles.embeddedMessagePressable} activeOpacity={0.9} onPress={() => handleMessagePress(item.id)} onLongPress={() => handleLongPress(item)}>
-                            <View style={[
+                            <View testID="message-bubble" style={[
                                 styles.bubble,
                                 isMyMessage ? styles.myBubble : styles.friendBubble,
                                 embedded && styles.embeddedMessageContent,
                                 embedded && (isMyMessage ? styles.embeddedOwnMessageContent : styles.embeddedFriendMessageContent),
                                 isImage && { padding: 0, backgroundColor: 'transparent' }
                             ]}>
-                                {item.pinned && <Text style={styles.pinnedLabel}>📌 Đã ghim</Text>}
-                                {replyTarget && <Text style={styles.replySnippet} numberOfLines={1}>↪ {replyTarget.sender?.username || 'Tin nhắn'}: {replyTarget.content}</Text>}
+                                {item.replyToId != null && <Text style={styles.replySnippet} numberOfLines={2}>↪ {replyTarget ? `${messageAuthor(replyTarget)}: ${messagePreview(replyTarget)}` : 'Tin nhắn gốc không còn trong lịch sử'}</Text>}
                                 {isImage ? (
                                     <TouchableOpacity onPress={() => { setSelectedImage(BASE_URL_IMG + item.content); setModalVisible(true); }} onLongPress={() => handleLongPress(item)} accessibilityRole="button" accessibilityLabel="Mở ảnh">
                                         <Image
@@ -696,13 +733,12 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
     };
 
     const visibleMessages = messages.filter(message =>
-        (!showPinnedOnly || message.pinned) &&
         (!searchText.trim() || String(message.content || '').toLowerCase().includes(searchText.trim().toLowerCase()))
     );
 
     return (
         <View style={[styles.container, embedded && styles.embeddedContainer]}>
-        {!embedded && !isWideLayout && <ChatWallpaper uri={wallpaper.uri} />}
+        {!embedded && !isWideLayout && !wallpaper.uri && <ChatWallpaper uri={null} />}
         <SafeAreaView style={[styles.safeContent, isWideLayout && styles.desktopLayout, embedded && styles.embeddedSafeContent]} edges={embedded ? [] : ['top', 'left', 'right']}>
         {isWideLayout && <View style={styles.wallpaperColumn}>
             <ChatWallpaper uri={wallpaper.uri} />
@@ -726,41 +762,47 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
             </View>
         </View>}
         <KeyboardAvoidingView style={[styles.keyboardContent, embedded && styles.embeddedKeyboardContent]} behavior={Platform.OS === 'ios' ? 'padding' : Platform.OS === 'android' ? 'height' : undefined} keyboardVerticalOffset={0}>
-            <View style={[styles.chatHeader, embedded && styles.embeddedHeader]}>
+            {!isWideLayout && wallpaper.uri && <View nativeID={embedded ? 'embedded-chat-wallpaper' : 'chat-wallpaper'} style={StyleSheet.absoluteFillObject} pointerEvents="none"><ChatWallpaper uri={wallpaper.uri} /></View>}
+            <View nativeID="chat-header" style={[styles.chatHeader, embedded && styles.embeddedHeader]}>
                 {!embedded && !isWideLayout && <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton} accessibilityRole="button" accessibilityLabel="Quay lại">
                     <Ionicons name="arrow-back" size={23} color="#d8d9dd" />
                 </TouchableOpacity>}
-                {embedded ? <Ionicons name="at" size={24} color="#8e9297" /> : <Avatar uri={friendAvatarUrl} name={friendUsername} size={36} />}
+                {embedded ? (isChannelMode ? <Text style={styles.channelHash}>#</Text> : <Avatar uri={friendAvatarUrl} name={friendUsername} size={32} />) : <Avatar uri={friendAvatarUrl} name={friendUsername} size={36} />}
                 <View style={styles.chatIdentity}>
                     <View style={embedded && styles.embeddedIdentity}>
                         <Text style={styles.chatName} numberOfLines={1}>{conversationName}</Text>
-                        {embedded && <View style={[styles.embeddedStatus, { backgroundColor: friendStatus === 'ONLINE' ? '#3ba55d' : '#72767d' }]} accessibilityLabel={friendStatus === 'ONLINE' ? 'Trực tuyến' : 'Ngoại tuyến'} />}
+                        {embedded && !isChannelMode && <View style={[styles.embeddedStatus, { backgroundColor: friendStatus === 'ONLINE' ? '#3ba55d' : '#72767d' }]} accessibilityLabel={friendStatus === 'ONLINE' ? 'Trực tuyến' : 'Ngoại tuyến'} />}
                     </View>
                     {!embedded && <Text style={styles.presenceText}>{isChannelMode ? 'Trò chuyện trong kênh' : 'Tin nhắn riêng'}</Text>}
                 </View>
                 <View style={styles.headerTools}>
-                    {!embedded && <TouchableOpacity onPress={() => wallpaper.setOpen(true)} style={styles.headerSearchButton} accessibilityRole="button" accessibilityLabel="Đổi ảnh nền trò chuyện">
+                    <TouchableOpacity onPress={() => wallpaper.setOpen(true)} style={styles.headerSearchButton} accessibilityRole="button" accessibilityLabel="Đổi ảnh nền trò chuyện">
                         <Ionicons name="image-outline" size={20} color="#eadbc8" />
-                    </TouchableOpacity>}
-                    {embedded && <TouchableOpacity disabled style={[styles.headerSearchButton, styles.disabledButton]} accessibilityRole="button" accessibilityState={{ disabled: true }} accessibilityLabel="Gọi thoại chưa được hỗ trợ">
+                    </TouchableOpacity>
+                    {!isChannelMode && <TouchableOpacity onPress={() => startVideoCall('audio')} style={styles.headerSearchButton} accessibilityRole="button" accessibilityLabel="Gọi thoại">
                         <Ionicons name="call-outline" size={21} color="#b9bbbe" />
                     </TouchableOpacity>}
                     {!isChannelMode && (
-                        <TouchableOpacity onPress={startVideoCall} disabled={embedded && (!global.stompClient?.connected || !!global.activeVideoCall || !!global.inVoiceChannel)} style={styles.headerSearchButton} accessibilityRole="button" accessibilityLabel="Gọi video">
+                        <TouchableOpacity onPress={() => startVideoCall('video')} style={styles.headerSearchButton} accessibilityRole="button" accessibilityLabel="Gọi video">
                             <Ionicons name="videocam" size={21} color="#b9bbbe" />
                         </TouchableOpacity>
                     )}
                     {embedded && <>
-                        <TouchableOpacity onPress={() => setShowPinnedOnly(previous => !previous)} style={[styles.headerSearchButton, showPinnedOnly && styles.headerToolActive]} accessibilityRole="button" accessibilityState={{ selected: showPinnedOnly }} accessibilityLabel={showPinnedOnly ? 'Hiện tất cả tin nhắn' : 'Tin nhắn đã ghim'}>
-                            <Ionicons name="pin-outline" size={21} color="#b9bbbe" />
-                        </TouchableOpacity>
-                        <TouchableOpacity onPress={toggleProfile} style={[styles.headerSearchButton, profileOpen && styles.headerToolActive]} accessibilityRole="button" accessibilityState={{ expanded: profileOpen }} accessibilityLabel="Hồ sơ người dùng">
+                        {!isChannelMode && <TouchableOpacity onPress={toggleProfile} style={[styles.headerSearchButton, profileOpen && styles.headerToolActive]} accessibilityRole="button" accessibilityState={{ expanded: profileOpen }} accessibilityLabel="Hồ sơ người dùng">
                             <Ionicons name="person-outline" size={21} color="#b9bbbe" />
-                        </TouchableOpacity>
+                        </TouchableOpacity>}
+                        {isChannelMode && <>
+                            <TouchableOpacity onPress={onToggleMembers} disabled={!onToggleMembers} style={[styles.headerSearchButton, membersVisible && styles.headerToolActive, !onToggleMembers && styles.disabledButton]} accessibilityRole="button" accessibilityState={{ disabled: !onToggleMembers, expanded: membersVisible }} accessibilityLabel="Danh sách thành viên">
+                                <Ionicons name="people-outline" size={21} color="#b9bbbe" />
+                            </TouchableOpacity>
+                        </>}
                     </>}
                     <TouchableOpacity onPress={() => { setSearchOpen(!searchOpen); setSearchText(''); }} style={[styles.headerSearchButton, searchOpen && styles.headerToolActive]} accessibilityRole="button" accessibilityLabel={searchOpen ? 'Đóng tìm kiếm' : 'Tìm tin nhắn'}>
                         <Ionicons name="search" size={19} color="#d4d5da" />
                     </TouchableOpacity>
+                    {embedded && isChannelMode && <TouchableOpacity onPress={onOpenServerInfo} disabled={!onOpenServerInfo} style={[styles.headerSearchButton, !onOpenServerInfo && styles.disabledButton]} accessibilityRole="button" accessibilityState={{ disabled: !onOpenServerInfo }} accessibilityLabel="Thông tin máy chủ">
+                        <Ionicons name="information-circle-outline" size={21} color="#b9bbbe" />
+                    </TouchableOpacity>}
                 </View>
             </View>
             {searchOpen && <View style={styles.searchBar}>
@@ -768,13 +810,13 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                 <TextInput style={styles.searchInput} value={searchText} onChangeText={setSearchText} placeholder="Tìm tin nhắn..." placeholderTextColor="#9a9ca5" autoFocus accessibilityLabel="Tìm trong cuộc trò chuyện" />
                 <TouchableOpacity style={styles.backButton} onPress={() => { setSearchOpen(false); setSearchText(''); }} accessibilityRole="button" accessibilityLabel="Đóng tìm kiếm"><Ionicons name="close" size={21} color="#dcddde" /></TouchableOpacity>
             </View>}
-            {messages.length === 0 && !searchText.trim() && !showPinnedOnly ? (
+            {messages.length === 0 && !searchText.trim() ? (
                 <ScrollView style={styles.messageList} contentContainerStyle={styles.welcomeScroll} keyboardShouldPersistTaps="handled">
-                    <View style={[styles.welcomeContent, embedded && styles.embeddedWelcome]}>
+                    <View style={[styles.welcomeContent, embedded && styles.embeddedWelcome, !!wallpaper.uri && styles.wallpaperWelcome]}>
                         <View style={[styles.welcomeAvatar, embedded && styles.embeddedWelcomeAvatar]}><Avatar uri={friendAvatarUrl} name={friendUsername} size={62} /></View>
-                        <Text style={[styles.welcomeName, embedded && styles.embeddedWelcomeText]}>{friendUsername || 'Cuộc trò chuyện mới'}</Text>
+                        <Text style={[styles.welcomeName, embedded && styles.embeddedWelcomeText]}>{isChannelMode ? `# ${conversationName}` : (friendUsername || 'Cuộc trò chuyện mới')}</Text>
                         <Text style={[styles.welcomeTitle, embedded && styles.embeddedWelcomeText]}>{isChannelMode ? 'Bắt đầu trò chuyện cùng mọi người trong kênh.' : 'Gửi lời chào để bắt đầu cuộc trò chuyện.'}</Text>
-                        <Text style={styles.composerHint}>{embedded ? 'Nhấn giữ tin nhắn để trả lời, sao chép hoặc ghim.' : 'Nhấn giữ tin nhắn để trả lời, sao chép hoặc thả cảm xúc.'}</Text>
+                        <Text style={styles.composerHint}>{embedded ? 'Nhấn giữ tin nhắn để trả lời hoặc sao chép.' : 'Nhấn giữ tin nhắn để trả lời, sao chép hoặc thả cảm xúc.'}</Text>
                     </View>
                 </ScrollView>
             ) : (
@@ -785,12 +827,12 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                     contentContainerStyle={[styles.messageListContent, embedded && styles.embeddedMessageList]}
                     keyboardShouldPersistTaps="handled"
                     keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-                    ListEmptyComponent={<Text style={styles.noSearchResults}>{showPinnedOnly ? 'Không có tin nhắn đã ghim phù hợp.' : 'Không tìm thấy tin nhắn phù hợp.'}</Text>}
+                    ListEmptyComponent={<Text style={styles.noSearchResults}>Không tìm thấy tin nhắn phù hợp.</Text>}
                 />
             )}
 
             {replyToMessage && <View style={styles.replyComposer}>
-                <Text style={styles.replyComposerText} numberOfLines={1}>Trả lời: {replyToMessage.sender?.username || 'tin nhắn'} — {replyToMessage.content}</Text>
+                <Text style={styles.replyComposerText} numberOfLines={1}>Trả lời {messageAuthor(replyToMessage)} — {messagePreview(replyToMessage)}</Text>
                 <TouchableOpacity style={styles.backButton} onPress={() => setReplyToMessage(null)} accessibilityRole="button" accessibilityLabel="Hủy trả lời"><Ionicons name="close" size={20} color="#b9bbbe" /></TouchableOpacity>
             </View>}
 
@@ -836,10 +878,13 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                     <>
                         <View style={styles.composerInputWrap}>
                         <TextInput
+                            ref={inputRef}
+                            selection={forcedSelection}
+                            onSelectionChange={event => { inputSelection.current = event.nativeEvent.selection; }}
                             style={[styles.input, { height: inputHeight }]}
                             value={input}
-                            onChangeText={setInput}
-                            placeholder={embedded ? `Nhắn tin @${friendUsername || 'bạn bè'}` : 'Nhắn tin...'}
+                            onChangeText={value => { setForcedSelection(undefined); setInput(value); }}
+                            placeholder={isChannelMode ? `Nhắn tin vào #${conversationName.replace(/^#\s*/, '')}` : embedded ? `Nhắn tin @${friendUsername || 'bạn bè'}` : 'Nhắn tin...'}
                             placeholderTextColor="#c6cbc8"
                             onFocus={() => setMenuOpen(false)}
                             accessibilityLabel="Nội dung tin nhắn"
@@ -872,6 +917,12 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                         </View>
 
                         {/* Logic nút gửi: Nếu có chữ -> Gửi Text, Nếu trống -> Nút Ghi âm */}
+                        <TouchableOpacity onPress={() => {
+                            if (Platform.OS === 'web' && Number.isInteger(inputRef.current?.selectionStart)) {
+                                inputSelection.current = { start: inputRef.current.selectionStart, end: inputRef.current.selectionEnd };
+                            }
+                            setMenuOpen(false); setEmojiOpen(true);
+                        }} style={styles.composerActionButton} accessibilityRole="button" accessibilityLabel="Chọn emoji"><Ionicons name="happy-outline" size={23} color="#b9bbbe" /></TouchableOpacity>
                         {input.length > 0 ? (
                             <TouchableOpacity onPress={() => sendMessage(input, 'TEXT')} disabled={!input.trim() || isUploading} style={[styles.composerActionButton, styles.sendButton, embedded && styles.embeddedSendButton, (!input.trim() || isUploading) && styles.disabledButton]} accessibilityRole="button" accessibilityLabel="Gửi tin nhắn">
                                 <Ionicons name="send" size={22} color="#fff" />
@@ -884,7 +935,7 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                     </>
                 )}
             </View>
-            {Platform.OS === 'web' && <Text style={[styles.keyboardHint, embedded && styles.embeddedKeyboardHint]}>Enter để gửi · Shift + Enter để xuống dòng</Text>}
+            {Platform.OS === 'web' && <Text style={[styles.keyboardHint, embedded && styles.embeddedKeyboardHint, !!wallpaper.uri && styles.wallpaperHint]}>Enter để gửi · Shift + Enter để xuống dòng</Text>}
 
             <Modal visible={modalVisible} transparent={true} onRequestClose={() => setModalVisible(false)}>
                 <SafeAreaView style={styles.imagePreview}>
@@ -907,14 +958,14 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                     </View>
                 </KeyboardAvoidingView>
             </Modal>
-            <Modal visible={messageActions.length > 0} transparent animationType="slide" onRequestClose={() => setMessageActions([])}>
-                <View style={styles.actionBackdrop}>
+            <Modal visible={messageActions.length > 0} transparent animationType={Platform.OS === 'web' ? 'none' : 'slide'} onRequestClose={() => setMessageActions([])}>
+                <View style={[styles.actionBackdrop, Platform.OS === 'web' && styles.contextBackdrop]}>
                     <TouchableOpacity style={StyleSheet.absoluteFillObject} activeOpacity={1} onPress={() => setMessageActions([])} accessibilityRole="button" accessibilityLabel="Đóng tùy chọn tin nhắn" />
-                    <SafeAreaView edges={['bottom', 'left', 'right']} style={[styles.actionSheet, { maxHeight: height * 0.75 }]}>
-                        <View style={styles.sheetHandle} />
+                    <SafeAreaView edges={Platform.OS === 'web' ? [] : ['bottom', 'left', 'right']} style={[styles.actionSheet, { maxHeight: height * 0.75 }, Platform.OS === 'web' && [styles.contextMenu, { left: Math.max(8, Math.min(contextPoint?.x ?? (width - 248) / 2, width - 248)), top: Math.max(8, Math.min(contextPoint?.y ?? height * 0.2, height - Math.min(height * 0.75, messageActions.length * 48 + 64) - 8)) }]]} accessibilityLabel="Menu tin nhắn">
+                        {Platform.OS !== 'web' && <View style={styles.sheetHandle} />}
                         <Text style={styles.actionTitle}>{messageActionsTitle}</Text>
                         <ScrollView keyboardShouldPersistTaps="handled">
-                            {messageActions.map(action => <TouchableOpacity key={action.text} style={styles.messageAction} accessibilityRole="button" accessibilityLabel={action.text} onPress={() => { setMessageActions([]); action.onPress?.(); }}>
+                            {messageActions.map(action => <TouchableOpacity key={action.text} disabled={action.disabled} style={styles.messageAction} accessibilityRole="button" accessibilityLabel={action.text} onPress={() => { setMessageActions([]); action.onPress?.(); }}>
                                 <Text style={[styles.messageActionText, action.style === 'destructive' && styles.destructiveText, action.style === 'cancel' && styles.cancelActionText]}>{action.text}</Text>
                             </TouchableOpacity>)}
                         </ScrollView>
@@ -922,6 +973,33 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
                 </View>
             </Modal>
             <WallpaperSettings wallpaper={wallpaper} conversationName={conversationName} />
+            <EmojiPicker visible={emojiOpen} onClose={() => setEmojiOpen(false)} onSelect={emoji => {
+                const start = Math.min(inputSelection.current.start, input.length);
+                const end = Math.min(inputSelection.current.end, input.length);
+                setInput(input.slice(0, start) + emoji + input.slice(end));
+                const selection = { start: start + emoji.length, end: start + emoji.length };
+                inputSelection.current = selection;
+                setForcedSelection(selection);
+                setEmojiOpen(false);
+                setTimeout(() => { if (isMounted.current) inputRef.current?.focus(); }, 50);
+            }} />
+            <ForwardMessageModal message={forwardMessage} myId={myId} onClose={() => setForwardMessage(null)} onSend={target => {
+                const client = stompClient.current;
+                if (!client?.connected || !forwardMessage) {
+                    if (Platform.OS === 'web') showNotice('Thông báo', 'Kết nối chat chưa sẵn sàng. Vui lòng thử lại.');
+                    else showNotice('Chưa kết nối', 'Vui lòng thử lại.');
+                    return false;
+                }
+                const payload = { content: forwardMessage.content, type: forwardMessage.type || 'TEXT', duration: forwardMessage.duration || 0, replyToId: null };
+                try {
+                    client.send(target.type === 'CHANNEL' ? '/app/channel-message' : '/app/private-message', {}, JSON.stringify(target.type === 'CHANNEL' ? { ...payload, sender: { id: myId }, channel: { id: target.id } } : { ...payload, senderId: myId, receiverId: target.id }));
+                    return true;
+                } catch {
+                    if (Platform.OS === 'web') showNotice('Thông báo', 'Không thể chuyển tiếp. Hãy thử lại.');
+                    else showNotice('Lỗi', 'Không thể chuyển tiếp. Hãy thử lại.');
+                    return false;
+                }
+            }} />
         </KeyboardAvoidingView>
         </SafeAreaView>
         {embedded && profileOpen && <>
@@ -965,31 +1043,38 @@ export function ChatContent({ route, navigation, embedded = false, friendStatus 
 }
 
 const styles = StyleSheet.create({
+    contextBackdrop: { backgroundColor: 'transparent' },
+    contextMenu: { position: 'absolute', width: 240, borderRadius: 10, paddingBottom: 4, borderWidth: 1, borderColor: '#454850', backgroundColor: '#232428', shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 12, elevation: 12 },
+    wallpaperMessageMeta: { backgroundColor: 'rgba(23,24,28,0.92)', borderRadius: 6, paddingHorizontal: 7, paddingVertical: 4 },
+    wallpaperWelcome: { backgroundColor: 'rgba(23,24,28,0.9)', borderRadius: 12 },
+    wallpaperHint: { color: '#dcddde', backgroundColor: 'rgba(23,24,28,0.92)' },
     // Giao diện chat nhúng dùng màu và bố cục của khu vực chính.
     embeddedContainer: { flex: 1, minWidth: 0, minHeight: 0, flexDirection: 'row', backgroundColor: '#36393f' },
     embeddedSafeContent: { minWidth: 0 },
     embeddedKeyboardContent: { borderRadius: 0, backgroundColor: '#36393f' },
     embeddedHeader: { minHeight: 60, paddingVertical: 6, backgroundColor: '#36393f', borderBottomColor: '#202225' },
     embeddedIdentity: { flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0 },
+    channelHash: { color: '#8e9297', fontSize: 26, width: 24, textAlign: 'center' },
     embeddedStatus: { width: 8, height: 8, borderRadius: 4, flexShrink: 0 },
     embeddedMessageList: { maxWidth: '100%', paddingHorizontal: 0, paddingVertical: 12 },
     embeddedMessageRow: { justifyContent: 'flex-start', alignItems: 'flex-start', gap: 10, paddingHorizontal: 16, marginVertical: 6 },
+    embeddedAvatar: { width: 40, height: 40, flexShrink: 0, alignSelf: 'flex-end' },
     embeddedOwnMessageRow: { flexDirection: 'row-reverse' },
     embeddedMessageBody: { flexShrink: 1, minWidth: 0, maxWidth: '78%', alignItems: 'flex-start' },
     embeddedOwnMessageBody: { alignItems: 'flex-end' },
-    embeddedMessageMeta: { flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', maxWidth: '100%', gap: 8, marginBottom: 5 },
+    embeddedMessageMeta: { flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', maxWidth: '100%', columnGap: 8, rowGap: 2, marginBottom: 5 },
     embeddedOwnMessageMeta: { flexDirection: 'row-reverse' },
     embeddedMessagePressable: { maxWidth: '100%' },
     embeddedAuthorName: { fontSize: 14, fontWeight: '600', flexShrink: 1 },
-    embeddedMessageTime: { color: '#8e9297', fontSize: 11 },
-    embeddedMessageContent: { paddingHorizontal: 12, paddingVertical: 8, borderWidth: 0, borderRadius: 12, minHeight: 36, minWidth: 40 },
+    embeddedMessageTime: { color: '#c5c8ce', fontSize: 11 },
+    embeddedMessageContent: { paddingHorizontal: 12, paddingVertical: 8, borderWidth: 0, borderRadius: 12, minHeight: 40, minWidth: 40 },
     embeddedOwnMessageContent: { backgroundColor: '#5865F2', borderBottomRightRadius: 4 },
     embeddedFriendMessageContent: { backgroundColor: '#2f3136', borderBottomLeftRadius: 4 },
     embeddedMessageText: { color: '#dcddde', fontSize: 16, lineHeight: 24 },
     embeddedMessageImage: { width: 400, maxWidth: '100%', height: 240, borderRadius: 8, marginTop: 4 },
     embeddedDateDivider: { flexDirection: 'row', gap: 12, marginHorizontal: 20, marginVertical: 12 },
-    embeddedDateLine: { flex: 1, height: 1, backgroundColor: '#4f545c' },
-    embeddedDateLabel: { backgroundColor: 'transparent', color: '#8e9297', fontSize: 11, paddingHorizontal: 0, paddingVertical: 0 },
+    embeddedDateLine: { flex: 1, height: 1, backgroundColor: '#72767d' },
+    embeddedDateLabel: { backgroundColor: '#232428', color: '#dcddde', fontSize: 11, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 10 },
     embeddedInputArea: { width: '96%', maxWidth: '100%', backgroundColor: '#40444b', borderWidth: 0, borderRadius: 8, marginBottom: 0 },
     embeddedSendButton: { backgroundColor: '#5865F2' },
     embeddedKeyboardHint: { color: '#8e9297', textShadowRadius: 0, paddingVertical: 7 },
@@ -1099,7 +1184,6 @@ const styles = StyleSheet.create({
     timestampContainer: { alignItems: 'center', marginVertical: 15 },
     timestampText: { color: '#f3e8d9', fontSize: 11, fontWeight: '500', backgroundColor: 'rgba(20, 35, 40, 0.8)', paddingHorizontal: 14, paddingVertical: 7, borderRadius: 12 },
     detailTime: { color: '#fff0da', fontSize: 11, marginTop: 4, marginHorizontal: 5, backgroundColor: 'rgba(20, 35, 40, 0.8)', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, alignSelf: 'flex-end' },
-    pinnedLabel: { color: '#ffd166', fontSize: 11, marginBottom: 4 },
     replySnippet: { color: '#c7c9ce', fontSize: 12, borderLeftWidth: 2, borderLeftColor: '#b9bbbe', paddingLeft: 6, marginBottom: 4 },
     reactionsRow: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 4, justifyContent: 'flex-end' },
     reactionChip: { minHeight: 44, minWidth: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 12, borderWidth: 1, borderColor: 'rgba(239, 222, 197, 0.4)', backgroundColor: 'rgba(20, 35, 40, 0.9)', paddingHorizontal: 8, paddingVertical: 6, margin: 2 },
