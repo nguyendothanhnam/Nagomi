@@ -11,6 +11,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import com.example.Nagomi.util.JwtUtils;
+import com.example.Nagomi.service.VoiceService;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -30,6 +32,8 @@ public class UserController {
     private UserRepository userRepo;
     @Autowired
     private SimpMessagingTemplate messagingTemplate;
+    @Autowired
+    private VoiceService voiceService;
     // API lấy danh sách bạn bè
     // URL: /api/users/friends/{userId}
     @GetMapping("/friends/{userId}")
@@ -42,13 +46,16 @@ public class UserController {
 
         // 2. Lọc ra người kia là ai
         for (FriendRequest req : friendships) {
-            if (req.getSender().getId().equals(userId)) {
-                // Nếu mình là người gửi -> Bạn là người nhận
-                friends.add(req.getReceiver());
-            } else {
-                // Nếu mình là người nhận -> Bạn là người gửi
-                friends.add(req.getSender());
-            }
+            if (req.getSender() == null || req.getReceiver() == null) continue;
+            User friend = userId.equals(req.getSender().getId()) ? req.getReceiver() : req.getSender();
+            if (friend.getId() == null) continue;
+            // Quan hệ bạn bè chỉ là bản sao; trạng thái hiện tại nằm trong users.
+            userRepo.findById(friend.getId()).ifPresent(latest -> {
+                friend.setStatus(voiceService.isInVoiceChannel(friend.getId()) ? "ONLINE" : latest.getStatus());
+                friend.setUsername(latest.getUsername());
+                friend.setAvatarUrl(latest.getAvatarUrl());
+                friends.add(friend);
+            });
         }
 
         return friends; // Trả về danh sách User (bạn bè)
@@ -62,16 +69,30 @@ public class UserController {
         }).orElse(ResponseEntity.notFound().build());
     }
     @PutMapping("/{userId}/status")
-    public ResponseEntity<?> updateUserStatus(@PathVariable Long userId, @RequestParam String status) {
-        return userRepo.findById(userId).map(user -> {
-            user.setStatus(status); // Cập nhật vào DB
-            userRepo.save(user);
-            // Gửi cả ID và Status mới ra kênh công khai "/topic/status"
-            messagingTemplate.convertAndSend("/topic/status", user);
-
-            return ResponseEntity.ok("Đã cập nhật trạng thái: " + status);
-        }).orElse(ResponseEntity.notFound().build());
+    public ResponseEntity<?> updateUserStatus(@PathVariable Long userId, @RequestParam String status,
+                                               @RequestHeader(value = "Authorization", required = false) String authorization) {
+        Long authenticatedUserId = JwtUtils.extractUserId(authorization);
+        if (authenticatedUserId == null || !authenticatedUserId.equals(userId))
+            return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
+        if (!"ONLINE".equals(status) && !"OFFLINE".equals(status))
+            return ResponseEntity.badRequest().body("Trạng thái không hợp lệ.");
+        // Một lệnh nền đến muộn không được ghi Offline khi phiên thoại còn hoạt động.
+        synchronized (voiceService) {
+            String effectiveStatus = "OFFLINE".equals(status) && voiceService.isInVoiceChannel(userId) ? "ONLINE" : status;
+            return userRepo.findById(userId).map(user -> {
+                user.setStatus(effectiveStatus);
+                userRepo.save(user);
+                Map<String, Object> presence = new HashMap<>();
+                presence.put("id", user.getId());
+                presence.put("username", user.getUsername());
+                presence.put("avatarUrl", user.getAvatarUrl());
+                presence.put("status", user.getStatus());
+                messagingTemplate.convertAndSend("/topic/status", (Object) presence);
+                return ResponseEntity.ok("Đã cập nhật trạng thái: " + effectiveStatus);
+            }).orElse(ResponseEntity.notFound().build());
+        }
     }
+
     @PutMapping("/{userId}")
     public ResponseEntity<String> updateUserInfo(@PathVariable Long userId, @RequestBody UserUpdateRequest request) {
         // 1. Tìm User
@@ -124,13 +145,28 @@ public class UserController {
     ) {
         try {
             List<Object[]> results = userRepo.searchUsersWithMutualCount(myId, keyword);
+            Map<Long, FriendRequest> relationships = friendRequestRepository.findActiveRelationships(myId);
 
             List<Map<String, Object>> response = results.stream().map(row -> {
                 Map<String, Object> map = new HashMap<>();
+                Long targetId = ((Number) row[0]).longValue();
                 map.put("id", row[0]);
                 map.put("username", row[1]);
                 map.put("avatarUrl", row[2]);
                 map.put("mutualFriends", row[3]);
+                FriendRequest relationship = relationships.get(targetId);
+                String friendStatus = "NONE";
+                if (relationship != null) {
+                    if (relationship.getStatus() == com.example.Nagomi.model.RequestStatus.ACCEPTED) {
+                        friendStatus = "FRIENDS";
+                    } else if (relationship.getSender().getId().equals(myId)) {
+                        friendStatus = "REQUEST_SENT";
+                    } else {
+                        friendStatus = "REQUEST_RECEIVED";
+                    }
+                    map.put("friendRequestId", relationship.getId());
+                }
+                map.put("friendStatus", friendStatus);
                 return map;
             }).collect(Collectors.toList());
 

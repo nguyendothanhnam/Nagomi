@@ -3,6 +3,7 @@ import {
     ActivityIndicator,
     Alert,
     AppState,
+    DeviceEventEmitter,
     Image,
     Modal,
     ScrollView,
@@ -19,23 +20,36 @@ import axios from 'axios';
 import * as Clipboard from 'expo-clipboard';
 import * as ImagePicker from 'expo-image-picker';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import Ionicons from 'react-native-vector-icons/Ionicons';
+import { Ionicons } from '@expo/vector-icons';
 import SockJS from 'sockjs-client';
-import Stomp from 'stompjs';
+import { Stomp } from 'stompjs/lib/stomp';
 import Avatar from '../components/Avatar';
+import { useVoiceSession } from '../components/VoiceSessionHost';
 import FriendList from '../components/FriendList';
 import UserService from '../services/UserService';
 import { BASE_URL, BASE_URL_IMG, SOCKET_URL, } from '../utils/constants';
 
 const API_URL = BASE_URL;
 export default function MainLayout({ navigation, route }) {
+    const voice = useVoiceSession();
     const [servers, setServers] = useState([]);
     const [selectedServer, setSelectedServer] = useState(null);
     const [channels, setChannels] = useState([]);
     const [currentUser, setCurrentUser] = useState(null);
+    const currentUserRef = useRef(null);
+    const sessionExpiredRef = useRef(false);
     const [isLoading, setIsLoading] = useState(true);
 
     const stompClient = useRef(null);
+    const statusSocketActive = useRef(false);
+    const statusSocketConnecting = useRef(false);
+    const statusSocketRetryTimer = useRef(null);
+    const statusSocketRetryCount = useRef(0);
+    const [statusSocketState, setStatusSocketState] = useState('CONNECTING');
+    const callSubscription = useRef(null);
+    const incomingCallRef = useRef(null);
+    const incomingCallTimer = useRef(null);
+    const [incomingCall, setIncomingCall] = useState(null);
     // 👇 Biến ref cho AppState (Trạng thái ứng dụng: active/background)
     const appState = useRef(AppState.currentState);
     // Modal States
@@ -91,16 +105,26 @@ export default function MainLayout({ navigation, route }) {
             return () => { };
         }, [selectedServer]) // Thêm selectedServer vào dependency để kiểm tra
     );
+    useEffect(() => {
+        const listener = DeviceEventEmitter.addListener('NagomiServerLeft', ({ serverId }) => {
+            setServers(previous => previous.filter(server => String(server.id) !== String(serverId)));
+            setSelectedServer(previous => String(previous?.id) === String(serverId) ? null : previous);
+            setChannels([]);
+        });
+        return () => listener.remove();
+    }, []);
     // 1. Khởi tạo
     useEffect(() => {
+        statusSocketActive.current = true;
         const init = async () => {
             try {
                 // const token = await AsyncStorage.getItem('userToken');
                 const userId = await AsyncStorage.getItem('userId');
                 const username = await AsyncStorage.getItem('username');
                 const avatarUrl = await AsyncStorage.getItem('avatarUrl');
+                if (!statusSocketActive.current) return;
                 if (userId) {
-
+                    currentUserRef.current = { id: userId, username, avatarUrl };
                     setCurrentUser({ id: userId, username, avatarUrl });
                     connectStatusSocket(userId);
                     fetchInitialVoiceStatus();
@@ -114,16 +138,31 @@ export default function MainLayout({ navigation, route }) {
         init();
         const subscription = AppState.addEventListener('change', nextAppState => {
             if (appState.current.match(/inactive|background/) && nextAppState === 'active') {
-                refreshStatus('ONLINE');
+                if (stompClient.current?.connected) refreshStatus('ONLINE');
+                else if (currentUserRef.current) connectStatusSocket(currentUserRef.current.id);
             } else if (appState.current === 'active' && nextAppState.match(/inactive|background/)) {
-                refreshStatus('OFFLINE');
+                // Khi đang gọi hoặc chia sẻ màn hình, chuyển app nền vẫn giữ Online.
+                if (!global.activeVoiceSession && !global.inVoiceChannel) refreshStatus('OFFLINE');
             }
             appState.current = nextAppState;
         });
 
         return () => {
-            refreshStatus('OFFLINE');
-            if (stompClient.current) stompClient.current.disconnect();
+            statusSocketActive.current = false;
+            if (statusSocketRetryTimer.current) clearTimeout(statusSocketRetryTimer.current);
+            statusSocketRetryTimer.current = null;
+            statusSocketConnecting.current = false;
+            if (!global.activeVoiceSession && !global.inVoiceChannel) refreshStatus('OFFLINE');
+            if (incomingCallTimer.current) clearTimeout(incomingCallTimer.current);
+            try { callSubscription.current?.unsubscribe(); } catch (_) { }
+            const client = stompClient.current;
+            if (global.stompClient === client) global.stompClient = null;
+            stompClient.current = null;
+            try {
+                if (client?.connected) client.disconnect();
+                else client?.ws?.close();
+            } catch (_) { }
+            if (global.activeVideoCall) global.activeVideoCall = null;
             subscription.remove();
         };
 
@@ -142,9 +181,24 @@ export default function MainLayout({ navigation, route }) {
     }, [selectedServer]);
     // Hàm phụ cập nhật nhanh status
     const refreshStatus = async (status) => {
-        const userId = await AsyncStorage.getItem('userId');
-        if (userId) {
-            UserService.updateStatus(userId, status);
+        if (sessionExpiredRef.current) return;
+        try {
+            const userId = await AsyncStorage.getItem('userId');
+            if (userId) await UserService.updateStatus(userId, status);
+        } catch (error) {
+            if (error.response?.status === 401 && !sessionExpiredRef.current) {
+                sessionExpiredRef.current = true;
+                // Bỏ qua phản hồi muộn của phiên cũ nếu người dùng đã đăng nhập lại.
+                if (await UserService.getToken() !== error.requestToken) {
+                    sessionExpiredRef.current = false;
+                    return;
+                }
+                await AsyncStorage.multiRemove(['userToken', 'userId', 'username', 'avatarUrl']);
+                global.activeVoiceSession?.leave?.();
+                navigation.reset({ index: 0, routes: [{ name: 'Login' }] });
+            } else if (error.response?.status !== 401) {
+                console.error('Lỗi cập nhật trạng thái:', error);
+            }
         }
     };
     // const connectStatusSocket = () => {
@@ -160,21 +214,46 @@ export default function MainLayout({ navigation, route }) {
     //         });
     //     });
     // };
+    const scheduleStatusSocketReconnect = (userId) => {
+        if (!statusSocketActive.current || sessionExpiredRef.current || statusSocketRetryTimer.current) return;
+        // Khi app trở lại foreground, AppState sẽ kết nối lại.
+        if (appState.current !== 'active' && !global.activeVoiceSession && !global.inVoiceChannel) return;
+        const delay = Math.min(1000 * (2 ** statusSocketRetryCount.current), 15000);
+        statusSocketRetryCount.current += 1;
+        statusSocketRetryTimer.current = setTimeout(() => {
+            statusSocketRetryTimer.current = null;
+            connectStatusSocket(userId);
+        }, delay);
+    };
+
     const connectStatusSocket = (userId) => { // 👈 Thêm tham số userId
+        if (!statusSocketActive.current || sessionExpiredRef.current || statusSocketConnecting.current || stompClient.current?.connected) return;
+        if (statusSocketRetryTimer.current) clearTimeout(statusSocketRetryTimer.current);
+        statusSocketRetryTimer.current = null;
+        statusSocketConnecting.current = true;
+        setStatusSocketState(statusSocketRetryCount.current ? 'RECONNECTING' : 'CONNECTING');
+        try {
         const socket = new SockJS(SOCKET_URL);
         const client = Stomp.over(socket); // Tạo biến tạm
         stompClient.current = client;
         stompClient.current.debug = null;
 
         stompClient.current.connect({}, () => {
+            if (!statusSocketActive.current || stompClient.current !== client) {
+                client.disconnect();
+                return;
+            }
+            statusSocketConnecting.current = false;
+            statusSocketRetryCount.current = 0;
+            setStatusSocketState('CONNECTED');
             global.stompClient = client;
             // 1. Đăng ký lắng nghe TRƯỚC
             stompClient.current.subscribe('/topic/status', (msg) => {
                 const updatedUser = JSON.parse(msg.body);
                 console.log(`User ${updatedUser.username} is now ${updatedUser.status}`);
 
-                // (Tùy chọn) Cập nhật lại list bạn bè nếu cần
-                // loadServers(...) hoặc kích hoạt event nào đó
+                // Cập nhật danh sách ngay khi nhận tín hiệu trạng thái.
+                DeviceEventEmitter.emit('nagomi:user-status', updatedUser);
             });
             stompClient.current.subscribe('/topic/server.voice.status', (msg) => {
                 const data = JSON.parse(msg.body);
@@ -183,13 +262,109 @@ export default function MainLayout({ navigation, route }) {
                     [data.channelId]: data.members // Cập nhật danh sách người dùng cho channelId tương ứng
                 }));
             });
+            callSubscription.current = client.subscribe(`/topic/call.${userId}`, message => {
+                try {
+                    const signal = JSON.parse(message.body);
+                    if (signal.type === 'CALL_REQUEST') handleIncomingCall(signal, userId);
+                    else if (signal.type === 'CALL_END' && String(incomingCallRef.current?.fromUserId) === String(signal.fromUserId)) {
+                        clearIncomingCall();
+                    }
+                } catch (error) {
+                    console.log('Lỗi nhận tín hiệu cuộc gọi:', error.message);
+                }
+            });
             // 2. Sau khi đã lắng nghe thành công, mới gọi API báo "Tôi đã ONLINE"
             if (userId) {
                 console.log("Socket connected! Sending ONLINE status...");
-                UserService.updateStatus(userId, 'ONLINE');
+                refreshStatus('ONLINE');
             }
 
-        }, (e) => console.error("Socket error:", e));
+        }, (e) => {
+            if (!statusSocketActive.current || stompClient.current !== client) return;
+            statusSocketConnecting.current = false;
+            stompClient.current = null;
+            callSubscription.current = null;
+            if (global.stompClient === client) global.stompClient = null;
+            try { client.ws.close(); } catch (_) { }
+            setStatusSocketState('RECONNECTING');
+            console.warn('Mất kết nối socket, sẽ thử lại:', e);
+            scheduleStatusSocketReconnect(userId);
+        });
+        } catch (error) {
+            statusSocketConnecting.current = false;
+            stompClient.current = null;
+            setStatusSocketState('RECONNECTING');
+            console.warn('Không thể mở socket, sẽ thử lại:', error.message);
+            scheduleStatusSocketReconnect(userId);
+        }
+    };
+
+    const sendCallResponse = (type, toUserId, reason = null) => {
+        const user = currentUserRef.current;
+        if (!stompClient.current?.connected || !user) return;
+        stompClient.current.send('/app/call.signal', {}, JSON.stringify({
+            type,
+            fromUserId: user.id,
+            toUserId,
+            fromUsername: user.username,
+            fromAvatarUrl: user.avatarUrl,
+            ...(reason ? { reason } : {}),
+        }));
+    };
+
+    const clearIncomingCall = () => {
+        if (incomingCallTimer.current) clearTimeout(incomingCallTimer.current);
+        incomingCallTimer.current = null;
+        incomingCallRef.current = null;
+        setIncomingCall(null);
+        if (global.activeVideoCall?.status === 'incoming') global.activeVideoCall = null;
+    };
+
+    const handleIncomingCall = (signal, userId) => {
+        if (String(signal.toUserId) !== String(userId)) return;
+        if (global.activeVideoCall || global.inVoiceChannel || incomingCallRef.current) {
+            const reason = global.inVoiceChannel ? 'Đang ở trong kênh thoại.' : 'Người dùng đang bận cuộc gọi khác.';
+            sendCallResponse('CALL_REJECT', signal.fromUserId, reason);
+            return;
+        }
+        incomingCallRef.current = signal;
+        global.activeVideoCall = { friendId: signal.fromUserId, status: 'incoming' };
+        setIncomingCall(signal);
+        incomingCallTimer.current = setTimeout(() => {
+            if (incomingCallRef.current === signal) {
+                sendCallResponse('CALL_REJECT', signal.fromUserId, 'Không trả lời sau 30 giây.');
+                clearIncomingCall();
+            }
+        }, 30000);
+    };
+
+    const rejectIncomingCall = () => {
+        const signal = incomingCallRef.current;
+        if (signal) sendCallResponse('CALL_REJECT', signal.fromUserId, 'Cuộc gọi bị từ chối.');
+        clearIncomingCall();
+    };
+
+    const acceptIncomingCall = () => {
+        const signal = incomingCallRef.current;
+        if (!signal || !currentUser) return;
+        if (global.inVoiceChannel) {
+            sendCallResponse('CALL_REJECT', signal.fromUserId, 'Bạn đang ở trong kênh thoại.');
+            clearIncomingCall();
+            return;
+        }
+        if (incomingCallTimer.current) clearTimeout(incomingCallTimer.current);
+        incomingCallTimer.current = null;
+        global.activeVideoCall = { friendId: signal.fromUserId, status: 'active' };
+        setIncomingCall(null);
+        incomingCallRef.current = null;
+        navigation.navigate('VideoCall', {
+            myId: currentUser.id,
+            myUsername: currentUser.username,
+            friendId: signal.fromUserId,
+            friendUsername: signal.fromUsername,
+            friendAvatarUrl: signal.fromAvatarUrl,
+            isCaller: false,
+        });
     };
     const handleGetInviteLink = async () => {
         if (!selectedServer) return;
@@ -216,6 +391,7 @@ export default function MainLayout({ navigation, route }) {
 
             if (res.data && Array.isArray(res.data)) {
                 setServers(res.data);
+                setSelectedServer(previous => previous && !res.data.some(server => String(server.id) === String(previous.id)) ? null : previous);
             } else {
                 setServers([]);
             }
@@ -314,7 +490,7 @@ export default function MainLayout({ navigation, route }) {
     const submitCreateServer = async () => {
         if (!newServerName.trim()) return Alert.alert("Lỗi", "Nhập tên Server!");
 
-        const result = await UserService.createServer(currentUser.id, newServerName, newServerIcon);
+        const result = await UserService.createServer(newServerName, newServerIcon);
 
         if (result) {
             setCreateServerVisible(false);
@@ -431,9 +607,11 @@ export default function MainLayout({ navigation, route }) {
         if (!currentUser) return;
 
         if (channel.type === 'VOICE') {
+            if (global.activeVoiceSession && String(global.activeVoiceSession.channelId) !== String(channel.id)) global.activeVoiceSession.leave?.();
             // 👇 ĐIỀU HƯỚNG SANG MÀN HÌNH VOICE CHANNEL
             navigation.navigate('VoiceChannel', {
                 channelId: channel.id,
+                serverId: selectedServer?.id,
                 channelName: channel.name,
                 currentUser: currentUser // Truyền thông tin user để hiện Avatar
             });
@@ -475,6 +653,18 @@ export default function MainLayout({ navigation, route }) {
 
     return (
         <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
+            {voice?.session && <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: '#173526', padding: 10, gap: 12 }}>
+                <TouchableOpacity style={{ flex: 1 }} onPress={() => navigation.navigate('VoiceChannel', voice.session)} accessibilityLabel="Mở lại kênh thoại đang kết nối">
+                    <Text style={{ color: '#9fefbc', fontWeight: '600' }}>Đang kết nối · {voice.session.channelName}</Text>
+                    <Text style={{ color: '#b5bac1', fontSize: 12 }}>Bấm để trở lại kênh thoại</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => global.activeVoiceSession?.leave?.()} accessibilityLabel="Rời kênh thoại" style={{ padding: 10 }}>
+                    <Ionicons name="call" size={22} color="#ff727b" />
+                </TouchableOpacity>
+            </View>}
+            {statusSocketState !== 'CONNECTED' && <View style={{ backgroundColor: '#3b354b', paddingHorizontal: 14, paddingVertical: 9 }}>
+                <Text style={{ color: '#e1dcf2', fontSize: 12 }}>{statusSocketState === 'CONNECTING' ? 'Đang kết nối thời gian thực...' : 'Mất kết nối thời gian thực · Đang thử kết nối lại...'}</Text>
+            </View>}
             <View style={{ flex: 1, flexDirection: 'row' }}>
 
                 {/* --- SIDEBAR TRÁI --- */}
@@ -671,6 +861,30 @@ export default function MainLayout({ navigation, route }) {
             </Modal> */}
 
             {/* MODAL HIỂN THỊ LINK MỜI */}
+            <Modal transparent visible={!!incomingCall} animationType="fade" onRequestClose={rejectIncomingCall}>
+                <View style={styles.modalOverlay}>
+                    <View style={styles.modalView}>
+                        <Text style={styles.modalTitle}>Cuộc gọi video đến</Text>
+                        <View style={{ alignItems: 'center', marginBottom: 20 }}>
+                            <Avatar uri={incomingCall?.fromAvatarUrl} name={incomingCall?.fromUsername} size={76} />
+                            <Text style={{ color: 'white', fontSize: 18, fontWeight: '700', marginTop: 12 }}>
+                                {incomingCall?.fromUsername || 'Bạn bè'}
+                            </Text>
+                            <Text style={{ color: '#b9bbbe', marginTop: 5 }}>đang gọi video cho bạn</Text>
+                        </View>
+                        <View style={styles.modalButtons}>
+                            <TouchableOpacity onPress={rejectIncomingCall} style={styles.btnCancel}>
+                                <Text style={styles.btnText}>Từ chối</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity onPress={acceptIncomingCall} style={[styles.btnAdd, { backgroundColor: '#3ba55d' }]}>
+                                <Text style={styles.btnText}>Chấp nhận</Text>
+                            </TouchableOpacity>
+                        </View>
+                    </View>
+                </View>
+            </Modal>
+
+            {/* MODAL HIỂN THỊ LINK MỜI */}
             <Modal transparent={true} visible={inviteLink !== null} animationType="fade" onRequestClose={() => setInviteLink(null)}>
                 <View style={styles.modalOverlay}>
                     <View style={styles.modalView}>
@@ -711,10 +925,10 @@ export default function MainLayout({ navigation, route }) {
 }
 
 const styles = StyleSheet.create({
-    container: { flex: 1, backgroundColor: '#202225' },
+    container: { flex: 1, backgroundColor: '#202124' },
 
     // Sidebar
-    sidebar: { width: 72, backgroundColor: '#202225', alignItems: 'center', paddingTop: 10, justifyContent: 'space-between', paddingBottom: 10 },
+    sidebar: { width: 72, backgroundColor: '#1c1d20', alignItems: 'center', paddingTop: 10, justifyContent: 'space-between', paddingBottom: 10 },
     divider: { width: 32, height: 2, backgroundColor: '#36393f', marginBottom: 10 },
     serverBtn: { width: 48, height: 48, justifyContent: 'center', alignItems: 'center', marginBottom: 10, borderRadius: 24, overflow: 'hidden' },
     selectedServerBtn: { borderColor: 'white', borderWidth: 2, borderRadius: 16 },
@@ -725,8 +939,8 @@ const styles = StyleSheet.create({
     editAvatarIcon: { position: 'absolute', right: -2, bottom: -2, backgroundColor: '#5865F2', borderRadius: 10, width: 16, height: 16, justifyContent: 'center', alignItems: 'center', borderWidth: 2, borderColor: '#202225' },
 
     // Content
-    contentArea: { flex: 1, backgroundColor: '#2f3136', borderTopLeftRadius: 10, overflow: 'hidden' },
-    serverHeader: { flexDirection: 'row', justifyContent: 'space-between', padding: 15, borderBottomWidth: 1, borderBottomColor: '#202225', height: 60, alignItems: 'center' },
+    contentArea: { flex: 1, backgroundColor: '#202124', overflow: 'hidden' },
+    serverHeader: { flexDirection: 'row', justifyContent: 'space-between', padding: 15, borderBottomWidth: 1, borderBottomColor: '#35363b', height: 60, alignItems: 'center', backgroundColor: '#242529' },
     serverTitle: { color: 'white', fontWeight: 'bold', fontSize: 16 },
 
     categoryHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5, marginTop: 10, paddingRight: 5 },
