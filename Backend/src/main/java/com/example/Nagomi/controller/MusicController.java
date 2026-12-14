@@ -1,7 +1,5 @@
 package com.example.Nagomi.controller;
 
-import com.example.Nagomi.dto.request.MusicControlRequest;
-import com.example.Nagomi.dto.request.MusicSyncMessage;
 import com.example.Nagomi.model.User;
 import com.example.Nagomi.service.VoiceService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,10 +25,6 @@ public class MusicController {
 
     @Autowired
     private VoiceService voiceService;
-
-    // Bộ nhớ tạm để lưu trạng thái nhạc của từng phòng (Key là channelId)
-    // Giúp người mới vào lấy được thông tin ngay mà không cần chờ người cũ phản hồi
-    private static final Map<Long, MusicSyncMessage> roomMusicStatus = new ConcurrentHashMap<>();
 
     private final Map<Long, Map<String, Object>> roomScreenShares = new HashMap<>();
     private final Map<Long, Long> screenRevisions = new HashMap<>();
@@ -74,23 +68,6 @@ public class MusicController {
         sendVoiceStatusUpdate(session[0], members);
     }
 
-    private static final Map<Long, Long> roomMusicUpdatedAt = new ConcurrentHashMap<>();
-
-    private MusicSyncMessage currentMusicStatus(Long channelId) {
-        MusicSyncMessage stored = roomMusicStatus.get(channelId);
-        if (stored == null) return null;
-        MusicSyncMessage snapshot = new MusicSyncMessage();
-        snapshot.setUrl(stored.getUrl());
-        snapshot.setTitle(stored.getTitle());
-        snapshot.setPlaying(stored.isPlaying());
-        snapshot.setLoop(stored.isLoop());
-        long elapsed = stored.isPlaying()
-                ? Math.max(0, System.currentTimeMillis() - roomMusicUpdatedAt.getOrDefault(channelId, System.currentTimeMillis())) : 0;
-        snapshot.setPosition(stored.getPosition() + elapsed);
-        return snapshot;
-    }
-
-    // --- LOGIC QUẢN LÝ NGƯỜI THAM GIA ---
     @MessageMapping("/voice.join/{channelId}")
     public synchronized void handleJoinVoice(@DestinationVariable Long channelId, @Payload User user, SimpMessageHeaderAccessor headers) {
         boolean canJoin = voiceService.joinChannel(channelId, user);
@@ -101,10 +78,6 @@ public class MusicController {
             messagingTemplate.convertAndSend("/topic/voice.members." + channelId, currentMembers);
             sendVoiceStatusUpdate(channelId, currentMembers);
 
-            // TỰ ĐỘNG GỬI THÔNG TIN NHẠC CHO NGƯỜI MỚI VÀO
-            if (roomMusicStatus.containsKey(channelId)) {
-                messagingTemplate.convertAndSend("/topic/music.sync." + channelId, currentMusicStatus(channelId));
-            }
         } else {
             messagingTemplate.convertAndSendToUser(user.getId().toString(), "/queue/errors", "Kênh đầy");
         }
@@ -176,42 +149,4 @@ public class MusicController {
         messagingTemplate.convertAndSend("/topic/voice.signal." + channelId, (Object) signal);
     }
 
-    // Backend giữ trạng thái và cộng thời gian đã phát cho người vào muộn.
-    @MessageMapping("/music.control/{channelId}")
-    public synchronized void handleMusicControl(@DestinationVariable Long channelId, @Payload MusicControlRequest request) {
-        String action = request.getAction();
-        MusicSyncMessage status = currentMusicStatus(channelId);
-        if ("REQUEST_SYNC".equals(action)) {
-            if (status != null) messagingTemplate.convertAndSend("/topic/music.sync." + channelId, status);
-            return;
-        }
-        if ("REFRESH_LIST".equals(action)) {
-            messagingTemplate.convertAndSend("/topic/music." + channelId, request);
-            return;
-        }
-        if (!List.of("PLAY", "PAUSE", "SEEK", "LOOP").contains(action == null ? "" : action)) return;
-        if (status == null) status = new MusicSyncMessage();
-        if ("PLAY".equals(action)) {
-            if (request.getUrl() == null || request.getUrl().isBlank()) return;
-            status.setUrl(request.getUrl());
-            status.setTitle(request.getTitle());
-            status.setPlaying(true);
-        } else if ("PAUSE".equals(action)) {
-            status.setPlaying(false);
-        }
-        if (status.getUrl() == null) return;
-        if (!"LOOP".equals(action) && request.getPosition() != null)
-            status.setPosition(Math.max(0, request.getPosition()));
-        if (request.getLoop() != null) status.setLoop(request.getLoop());
-        roomMusicStatus.put(channelId, status);
-        roomMusicUpdatedAt.put(channelId, System.currentTimeMillis());
-        messagingTemplate.convertAndSend("/topic/music.sync." + channelId, status);
-    }
-
-    @MessageMapping("/music.sync/{channelId}")
-    public synchronized void handleSyncMusic(@DestinationVariable Long channelId, @Payload MusicSyncMessage message) {
-        // Nguồn trạng thái là backend; client chỉ yêu cầu lấy lại bản hiện tại.
-        MusicSyncMessage status = currentMusicStatus(channelId);
-        if (status != null) messagingTemplate.convertAndSend("/topic/music.sync." + channelId, status);
-    }
 }

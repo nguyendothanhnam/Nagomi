@@ -8,7 +8,8 @@ export default function AddServerOptionsScreen({ navigation, route }) {
 
     // Hàm điều hướng khi chọn 'Tạo nhóm'
     const handleSelectCreateServer = () => {
-        navigation.navigate('Main', { openCreateServer: true });
+        if (navigation.popTo) navigation.popTo('Main', { openCreateServer: true });
+        else navigation.navigate('Main', { openCreateServer: true });
     };
 
     // Hàm điều hướng khi chọn 'Tham gia nhóm' (Placeholder)

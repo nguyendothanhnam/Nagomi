@@ -17,6 +17,27 @@ import static org.mockito.Mockito.*;
 
 class UserPresenceTests {
     @Test
+    void repeatedPresenceUpdatesOnlyPublishOnceAndOnlySaveTransitions() {
+        UserController controller = new UserController();
+        UserRepository users = mock(UserRepository.class);
+        SimpMessagingTemplate messages = mock(SimpMessagingTemplate.class);
+        ReflectionTestUtils.setField(controller, "userRepo", users);
+        ReflectionTestUtils.setField(controller, "voiceService", new VoiceService());
+        ReflectionTestUtils.setField(controller, "messagingTemplate", messages);
+        User user = new User(); user.setId(2L); user.setStatus("ONLINE"); user.setUsername("Hine");
+        when(users.findById(2L)).thenReturn(Optional.of(user));
+        String authorization = "Bearer " + JwtUtils.generateJwtToken(2L, "Hine");
+        for (int i = 0; i < 6; i++) controller.updateUserStatus(2L, "ONLINE", authorization);
+        verify(users, never()).save(any());
+        verify(messages, times(1)).convertAndSend(eq("/topic/status"), any(Object.class));
+        for (int i = 0; i < 6; i++) controller.updateUserStatus(2L, "OFFLINE", authorization);
+        verify(users, times(1)).save(user);
+        verify(messages, times(2)).convertAndSend(eq("/topic/status"), any(Object.class));
+        assertEquals("OFFLINE", user.getStatus());
+        controller.updateUserStatus(2L, "ONLINE", authorization);
+        verify(messages, times(3)).convertAndSend(eq("/topic/status"), any(Object.class));
+    }
+    @Test
     void friendsReadCurrentStatusInsteadOfEmbeddedSnapshot() {
         UserController controller = new UserController();
         FriendRequestRepository relations = mock(FriendRequestRepository.class);

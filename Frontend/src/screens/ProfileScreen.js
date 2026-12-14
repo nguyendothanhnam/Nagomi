@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { CommonActions, useFocusEffect } from '@react-navigation/native';
 import * as ImagePicker from 'expo-image-picker';
@@ -50,7 +51,7 @@ export default function ProfileScreen({ navigation }) {
     // --- XỬ LÝ ĐỔI AVATAR ---
     const handleChangeUserAvatar = async () => {
         const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (status !== 'granted') return Alert.alert("Lỗi", "Cần cấp quyền truy cập ảnh!");
+        if (status !== 'granted') return showNotice("Lỗi", "Cần cấp quyền truy cập ảnh!");
 
         let result = await ImagePicker.launchImageLibraryAsync({
             mediaTypes: 'Images', allowsEditing: true, aspect: [1, 1], quality: 0.7,
@@ -73,13 +74,13 @@ export default function ProfileScreen({ navigation }) {
                 }));
                 await AsyncStorage.setItem('avatarUrl', serverPath);
 
-                Alert.alert("Thành công", "Đã cập nhật Avatar mới!");
+                showNotice("Thành công", "Đã cập nhật Avatar mới!");
             } else {
-                Alert.alert("Lỗi", "Upload ảnh thất bại (Server trả về null)");
+                showNotice("Lỗi", "Upload ảnh thất bại (Server trả về null)");
             }
         } catch (error) {
             console.error("❌ LỖI UPLOAD AVATAR CHI TIẾT:", error.response || error.message);
-            Alert.alert("Lỗi", "Có lỗi xảy ra khi đổi Avatar.");
+            showNotice("Lỗi", "Có lỗi xảy ra khi đổi Avatar.");
         } finally {
             setIsUploading(false);
         }
@@ -138,7 +139,7 @@ export default function ProfileScreen({ navigation }) {
 
         } catch (e) {
             console.error("Lỗi đăng xuất:", e);
-            Alert.alert("Lỗi", "Không thể đăng xuất ngay lúc này.");
+            showNotice("Lỗi", "Không thể đăng xuất ngay lúc này.");
         }
     };
     const handleChangePasswordNavigation = () => {

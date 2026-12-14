@@ -4,6 +4,7 @@ import lombok.Data;
 
 @Data
 public class CallSignalMessage {
+    private String callType;
     private String type;
     private Long fromUserId;
     private Long toUserId;

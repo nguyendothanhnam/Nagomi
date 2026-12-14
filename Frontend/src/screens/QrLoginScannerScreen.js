@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useState } from 'react';
@@ -14,8 +15,8 @@ export default function QrLoginScannerScreen({ navigation }) {
     const [scanned, setScanned] = useState(false);
 
     const showMessage = (title, text) => {
-        if (Platform.OS === 'web') window.alert(`${title}\n\n${text}`);
-        else Alert.alert(title, text);
+        if (Platform.OS === 'web') showNotice('Thông báo', `${title}\n\n${text}`);
+        else showNotice(title, text);
     };
 
     const handleBarcode = ({ data }) => {

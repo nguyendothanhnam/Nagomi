@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -21,11 +22,13 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import UserService from '../services/UserService';
 import Avatar from './Avatar';
+import UnreadBadge from './UnreadBadge';
+import { uniqueById } from '../utils/uniqueById';
 
 const { width } = Dimensions.get('window');
 
 // Item Bạn bè
-const FriendItem = ({ friend, onPress, onOptionPress }) => (
+const FriendItem = ({ friend, onPress, onOptionPress, unread = 0 }) => (
     <TouchableOpacity style={styles.friendItem} onPress={onPress}>
         <Avatar uri={friend.avatarUrl} name={friend.username} size={40} style={{ marginRight: 10 }} />
         <View style={{ flex: 1 }}>
@@ -35,7 +38,8 @@ const FriendItem = ({ friend, onPress, onOptionPress }) => (
                 {friend.status === 'ONLINE' ? 'Online' : 'Offline'}
             </Text>
         </View>
-        <TouchableOpacity style={styles.moreBtn} onPress={() => onOptionPress(friend)}>
+        <UnreadBadge count={unread} />
+        <TouchableOpacity style={styles.moreBtn} onPress={() => onOptionPress(friend)} accessibilityRole="button" accessibilityLabel={`Tùy chọn bạn bè ${friend.username || 'Không tên'}`}>
             <Ionicons name="ellipsis-vertical" size={20} color="#b9bbbe" />
         </TouchableOpacity>
     </TouchableOpacity>
@@ -82,7 +86,7 @@ const ServerInviteItem = ({ invite, onRespond }) => (
         </View>
     </View>
 );
-export default function FriendList({ navigation }) {
+export default function FriendList({ navigation, onDataChange, onOpenChat, embedded = false, unreadCounts = {} }) {
     const [currentUser, setCurrentUser] = useState(null);
     const [friends, setFriends] = useState([]);
     const presenceUpdates = useRef(new Map());
@@ -112,6 +116,14 @@ export default function FriendList({ navigation }) {
     const [searchQuery, setSearchQuery] = useState('');
 
     const [serverInvites, setServerInvites] = useState([]);
+    // Cột DM dùng lại dữ liệu và cập nhật trạng thái của danh sách bạn bè hiện có.
+    useEffect(() => {
+        onDataChange?.({
+            friends,
+            pendingCount: pendingRequests.length + serverInvites.length,
+            isLoading: isLoading || !currentUser,
+        });
+    }, [friends, pendingRequests.length, serverInvites.length, isLoading, currentUser, onDataChange]);
     const loadCurrentUser = async () => {
         try {
             const id = await AsyncStorage.getItem('userId');
@@ -134,7 +146,7 @@ export default function FriendList({ navigation }) {
             setProfileData(data);
             setProfileModalVisible(true); // Mở Modal hồ sơ
         } catch (error) {
-            Alert.alert("Lỗi", "Không thể tải hồ sơ.");
+            showNotice("Lỗi", "Không thể tải hồ sơ.");
         }
     };
     const fetchData = useCallback(async (isBackground = false) => {
@@ -153,7 +165,7 @@ export default function FriendList({ navigation }) {
                 ]);
                 // Cập nhật State
                 // Không để phản hồi HTTP cũ ghi đè tín hiệu vừa nhận trong lúc tải.
-                setFriends(friendsData.map(friend => {
+                setFriends(uniqueById(friendsData).map(friend => {
                     const update = presenceUpdates.current.get(String(friend.id));
                     return update && update.receivedAt >= requestStartedAt ? { ...friend, status: update.status } : friend;
                 }));
@@ -184,6 +196,11 @@ export default function FriendList({ navigation }) {
 
     const handleChat = (friend) => {
         if (!currentUser) return;
+        // Trên màn hình rộng, MainLayout quản lý việc mở cuộc trò chuyện.
+        if (onOpenChat) {
+            onOpenChat(friend);
+            return;
+        }
         navigation.navigate('Chat', {
             myId: currentUser.id, friendId: friend.id, friendUsername: friend.username, friendAvatarUrl: friend.avatarUrl
         });
@@ -207,7 +224,7 @@ export default function FriendList({ navigation }) {
             } catch (error) {
                 console.error("Lỗi xóa bạn:", error);
                 const msg = "Không thể xóa bạn lúc này.";
-                if (Platform.OS === 'web') alert(msg); else Alert.alert("Lỗi", msg);
+                if (Platform.OS === 'web') showNotice('Thông báo', msg); else showNotice("Lỗi", msg);
             }
         };
 
@@ -231,8 +248,8 @@ export default function FriendList({ navigation }) {
             await UserService.respondToServerInvite(inviteId, accept);
             const msg = accept ? "Bạn đã tham gia máy chủ!" : "Đã từ chối lời mời.";
 
-            if (Platform.OS === 'web') alert(msg);
-            else Alert.alert("Thông báo", msg);
+            if (Platform.OS === 'web') showNotice('Thông báo', msg);
+            else showNotice("Thông báo", msg);
 
             fetchData(); // Tải lại dữ liệu để cập nhật danh sách Server và lời mời
         } catch (error) {
@@ -248,36 +265,36 @@ export default function FriendList({ navigation }) {
 
     const submitAddFriend = async () => {
         const targetName = friendNameInput.trim();
-        if (!targetName) { alert("Vui lòng nhập tên!"); return; }
+        if (!targetName) { showNotice('Thông báo', "Vui lòng nhập tên!"); return; }
 
         // 1. Kiểm tra xem người này đã là bạn chưa
         const isAlreadyFriend = friends.some(f => f.username === targetName);
         if (isAlreadyFriend) {
-            Alert.alert("Thông báo", "Người này đã có trong danh sách bạn bè.");
+            showNotice("Thông báo", "Người này đã có trong danh sách bạn bè.");
             return;
         }
 
         // 2. Kiểm tra xem đã gửi lời mời chưa (Chặn gửi lần 2)
         const isAlreadySent = sentRequests.some(r => r.receiver.username === targetName);
         if (isAlreadySent) {
-            Alert.alert("Thông báo", "Bạn đã gửi lời mời cho người này rồi.");
+            showNotice("Thông báo", "Bạn đã gửi lời mời cho người này rồi.");
             return;
         }
 
         try {
             const result = await UserService.addFriend(currentUser.id, targetName);
-            if (Platform.OS === 'web') alert(result); else Alert.alert("Thông báo", result);
+            if (Platform.OS === 'web') showNotice('Thông báo', result); else showNotice("Thông báo", result);
             setAddModalVisible(false);
             setFriendNameInput('');
             fetchData();
         } catch (error) {
             // Lấy thông báo lỗi từ Backend nếu có
             const msg = error.response?.data || "Lỗi kết nối hoặc người dùng không tồn tại.";
-            alert(msg);
+            showNotice('Thông báo', msg);
         }
     };
-    const handleAccept = async (requestId) => { try { await UserService.acceptRequest(requestId); fetchData(); } catch (error) { alert("Lỗi."); } };
-    const handleCancel = async (requestId) => { try { await UserService.cancelRequest(requestId); fetchData(); } catch (error) { alert("Lỗi."); } };
+    const handleAccept = async (requestId) => { try { await UserService.acceptRequest(requestId); fetchData(); } catch (error) { showNotice('Thông báo', "Lỗi."); } };
+    const handleCancel = async (requestId) => { try { await UserService.cancelRequest(requestId); fetchData(); } catch (error) { showNotice('Thông báo', "Lỗi."); } };
 
     if (!currentUser) return <ActivityIndicator size="large" color="#5865F2" style={{ marginTop: 50 }} />;
     const badgeCount = pendingRequests.length + serverInvites.length;
@@ -288,11 +305,11 @@ export default function FriendList({ navigation }) {
         friend.username?.toLowerCase().includes(searchQuery.toLowerCase())
     );
     return (
-        <View style={styles.container}>
-            <View style={styles.header}>
+        <View style={[styles.container, embedded && styles.embeddedContainer]}>
+            <View style={[styles.header, embedded && styles.embeddedHeader]}>
                 <Text style={styles.headerTitle}>Bạn bè</Text>
                 <View style={{ flexDirection: 'row' }}>
-                    <TouchableOpacity style={styles.iconButton} onPress={() => setRequestsModalVisible(true)}>
+                    <TouchableOpacity style={styles.iconButton} onPress={() => setRequestsModalVisible(true)} accessibilityRole="button" accessibilityLabel={`Quản lý lời mời, ${badgeCount} lời mời đang chờ`}>
                         <View>
                             <Ionicons name="notifications" size={24} color="#dcddde" />
                             {/* 👇 Sửa điều kiện ở đây từ pendingRequests.length thành badgeCount */}
@@ -303,7 +320,7 @@ export default function FriendList({ navigation }) {
                             )}
                         </View>
                     </TouchableOpacity>
-                    <TouchableOpacity style={styles.iconButton} onPress={() => navigation.navigate('AddFriend')}>
+                    <TouchableOpacity style={styles.iconButton} onPress={() => navigation.navigate('AddFriend')} accessibilityRole="button" accessibilityLabel="Thêm bạn bè từ danh sách">
                         <Ionicons name="person-add" size={24} color="#dcddde" />
                     </TouchableOpacity>
                 </View>
@@ -329,7 +346,7 @@ export default function FriendList({ navigation }) {
             <FlatList
                 data={filteredFriends}
                 keyExtractor={(item) => `friend-${item.id}`}
-                renderItem={({ item }) => <FriendItem friend={item} onPress={() => handleChat(item)} onOptionPress={handleOptionPress} />}
+                renderItem={({ item }) => <FriendItem friend={item} unread={unreadCounts[String(item.id)] || 0} onPress={() => handleChat(item)} onOptionPress={handleOptionPress} />}
                 ListEmptyComponent={<Text style={styles.emptyText}>{searchQuery ? "Không tìm thấy kết quả." : "Chưa có bạn bè nào."}</Text>}
                 refreshControl={
                     <RefreshControl
@@ -472,6 +489,8 @@ export default function FriendList({ navigation }) {
 
 const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#202124' },
+    embeddedContainer: { minHeight: 0, backgroundColor: '#36393f' },
+    embeddedHeader: { minHeight: 60, backgroundColor: '#36393f', borderBottomColor: '#202225' },
     header: { minHeight: 54, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, borderBottomWidth: 1, borderBottomColor: '#151619', backgroundColor: '#202124' },
     headerTitle: { color: 'white', fontSize: 16, fontWeight: 'bold' },
     iconButton: { padding: 5, marginLeft: 10 },

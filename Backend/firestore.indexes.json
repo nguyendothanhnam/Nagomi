@@ -1,0 +1,11 @@
+{
+  "indexes": [
+    { "collectionGroup": "private_messages", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "senderId", "order": "ASCENDING" }, { "fieldPath": "receiverId", "order": "ASCENDING" }, { "fieldPath": "id", "order": "DESCENDING" }] },
+    { "collectionGroup": "private_messages", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "senderId", "order": "ASCENDING" }, { "fieldPath": "receiverId", "order": "ASCENDING" }, { "fieldPath": "id", "order": "ASCENDING" }] },
+    { "collectionGroup": "channel_messages", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "channel.id", "order": "ASCENDING" }, { "fieldPath": "id", "order": "DESCENDING" }] },
+    { "collectionGroup": "channel_messages", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "channel.id", "order": "ASCENDING" }, { "fieldPath": "id", "order": "ASCENDING" }] },
+    { "collectionGroup": "channel_messages", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "channel.id", "order": "ASCENDING" }, { "fieldPath": "sender.id", "order": "ASCENDING" }, { "fieldPath": "id", "order": "ASCENDING" }] },
+    { "collectionGroup": "channel_messages", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "channel.id", "order": "ASCENDING" }, { "fieldPath": "mentions", "arrayConfig": "CONTAINS" }, { "fieldPath": "id", "order": "ASCENDING" }] }
+  ],
+  "fieldOverrides": []
+}

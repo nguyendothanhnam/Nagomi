@@ -2,9 +2,48 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import axios from 'axios';
 import { Platform } from 'react-native'; // 👇 QUAN TRỌNG: Thêm cái này để fix lỗi upload ảnh
 import { BASE_URL } from '../utils/constants';
+import { createServerInviteLink } from '../utils/serverInviteLinks';
 
 
 const UserService = {
+    getMessagePage: async (type, target, params = {}) => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/${type}/${target}/messages`, {
+            params, headers: { Authorization: `Bearer ${token}` }, timeout: 15000,
+        })).data;
+    },
+    getMessageContext: async (type, target, messageId) => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/${type}/${target}/messages/${messageId}/context`, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 15000,
+        })).data;
+    },
+    sendChatMessage: async (type, target, message) => {
+        const token = await UserService.getToken();
+        return (await axios.post(`${BASE_URL}/chat/${type}/${target}/messages`, message, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 15000,
+        })).data;
+    },
+    getMentionMembers: async channelId => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/channels/${channelId}/members`, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        })).data;
+    },
+    getChatChannel: async channelId => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/channels/${channelId}`, { headers: { Authorization: `Bearer ${token}` }, timeout: 10000 })).data;
+    },
+    getChatInbox: async () => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/inbox`, { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 })).data;
+    },
+    markChatRead: async (type, target, messageId) => {
+        const token = await UserService.getToken();
+        return (await axios.put(`${BASE_URL}/chat/${type}/${target}/read`, { messageId }, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        })).data;
+    },
     searchUsers: async (myId, keyword) => {
         try {
             const token = await UserService.getToken();
@@ -82,8 +121,7 @@ const UserService = {
             return response.data;
         } catch (error) {
             // Lấy thông báo lỗi cụ thể từ Backend trả về (ResponseEntity.body)
-            const msg = error.response?.data || "Lỗi kết nối Server";
-            throw msg;
+            throw error;
         }
     },
     logout: async () => {
@@ -419,6 +457,18 @@ const UserService = {
         });
         return response.data;
     },
+    getServerPermissions: async (serverId) => {
+        const token = await UserService.getToken();
+        const response = await axios.get(`${BASE_URL}/servers/${serverId}/permissions`, { headers: { Authorization: `Bearer ${token}` } });
+        return response.data;
+    },
+    updateServerInvitePermission: async (serverId, memberId, allowed) => {
+        const token = await UserService.getToken();
+        const response = await axios.put(`${BASE_URL}/servers/${serverId}/members/${memberId}/invite-permission`, null, {
+            params: { allowed }, headers: { Authorization: `Bearer ${token}` },
+        });
+        return response.data;
+    },
     updateServerMemberRole: async (serverId, memberId, role) => {
         const token = await UserService.getToken();
         const response = await axios.put(`${BASE_URL}/servers/${serverId}/members/${memberId}/role`, null, {
@@ -434,7 +484,7 @@ const UserService = {
             const response = await axios.get(`${BASE_URL}/servers/${serverId}/invite-link`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
-            return response.data;
+            return createServerInviteLink(response.data);
         } catch (error) {
             console.error("Lỗi lấy link mời:", error);
             return null;
@@ -481,6 +531,21 @@ const UserService = {
     },
 
     // Lấy danh sách nhạc đã lưu của kênh từ Database
+    getMusicState: async (channelId) => {
+        const token = await UserService.getToken();
+        const started = Date.now();
+        const response = await axios.get(`${BASE_URL}/channels/${channelId}/music/state`, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        });
+        return { state: response.data, clockOffset: response.data.serverTime - (started + Date.now()) / 2 };
+    },
+    controlMusic: async (channelId, command) => {
+        const token = await UserService.getToken();
+        const response = await axios.post(`${BASE_URL}/channels/${channelId}/music/control`, command, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        });
+        return response.data;
+    },
     getChannelPlaylist: async (channelId) => {
         try {
             const token = await UserService.getToken();
@@ -488,7 +553,7 @@ const UserService = {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
             return response.data;
-        } catch (error) { return []; }
+        } catch (error) { throw error; }
     },
 
     // Thêm bài hát mới vào Database của kênh
