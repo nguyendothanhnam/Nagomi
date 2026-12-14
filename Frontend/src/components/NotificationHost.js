@@ -32,7 +32,7 @@ export default function NotificationHost() {
     const content = <View pointerEvents="box-none" style={[styles.host, { top: Math.max(12, insets.top + 8), width: Math.min(400, width - 24) }]}>
         {notices.map(notice => <View key={notice.id} style={[styles.card, { borderLeftColor: COLORS[notice.type] || COLORS.info }]} accessibilityRole="alert" accessibilityLiveRegion="polite">
             <View style={[styles.icon, { backgroundColor: `${COLORS[notice.type] || COLORS.info}20` }]}><Ionicons name={notice.type === 'success' ? 'checkmark-circle-outline' : notice.type === 'error' ? 'alert-circle-outline' : 'information-circle-outline'} size={24} color={COLORS[notice.type] || COLORS.info} /></View>
-            <View style={styles.copy}><Text style={styles.title}>{notice.title}</Text><Text style={styles.message} numberOfLines={5}>{notice.message}</Text></View>
+            <View style={styles.copy}><Text style={styles.title}>{notice.title}</Text><Text style={styles.message} numberOfLines={5}>{notice.message}</Text>{notice.onPress && <TouchableOpacity onPress={() => { dismiss(notice.id); notice.onPress(); }} accessibilityRole="button" accessibilityLabel="Mở cuộc trò chuyện từ thông báo"><Text style={{ color: '#b7c6ff', marginTop: 8, fontWeight: '600' }}>Mở cuộc trò chuyện</Text></TouchableOpacity>}</View>
             <TouchableOpacity style={styles.close} onPress={() => dismiss(notice.id)} accessibilityRole="button" accessibilityLabel={`Đóng thông báo ${notice.title}`}><Ionicons name="close" size={18} color="#b9bbbe" /></TouchableOpacity>
         </View>)}
     </View>;

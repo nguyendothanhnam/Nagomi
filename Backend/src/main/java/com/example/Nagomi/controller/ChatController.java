@@ -5,14 +5,12 @@ import com.example.Nagomi.model.PrivateMessage;
 import com.example.Nagomi.repository.ChannelMessageRepository;
 import com.example.Nagomi.repository.PrivateMessageRepository;
 import com.example.Nagomi.util.JwtUtils;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Controller;
-import org.springframework.stereotype.Repository;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.ResponseBody;
@@ -33,47 +31,39 @@ public class ChatController {
     @Autowired private SimpMessagingTemplate messagingTemplate;
     @Autowired private ChannelMessageRepository channelMsgRepo;// Công cụ gửi tin
     @Autowired private ObjectMapper objectMapper;
+    @Autowired private com.example.Nagomi.service.ChatAccessService chatAccess;
+    @Autowired private com.example.Nagomi.service.ChatMessageService chatService;
+    @Autowired private com.example.Nagomi.service.ChatInboxService inbox;
 
     // Client gửi tới: /app/private-message
     @MessageMapping("/private-message")
-    public void sendPrivateMessage(@Payload PrivateMessage message) {
-        // 1. Lưu và lấy message đã có ID
-        PrivateMessage savedMsg = msgRepo.save(message);
-
-        // 2. Gửi cho Người Nhận (Receiver)
-        messagingTemplate.convertAndSend(
-                "/topic/private/" + savedMsg.getReceiverId(),
-                savedMsg
-        );
-        // 👇 3. THÊM DÒNG NÀY: Gửi ngược lại cho Người Gửi (Sender) - Để họ có ID thật
-        messagingTemplate.convertAndSend(
-                "/topic/private/" + savedMsg.getSenderId(),
-                savedMsg
-        );
+    public void sendPrivateMessage(@Payload PrivateMessage message, org.springframework.messaging.simp.SimpMessageHeaderAccessor headers) {
+        chatService.sendPrivate(chatAccess.identity(headers.getFirstNativeHeader("Authorization")), message.getReceiverId(),
+                new com.example.Nagomi.dto.request.ChatSendRequest(message.getContent(), message.getType(), message.getDuration(), message.getReplyToId()));
     }
+
     @GetMapping("/api/messages/{senderId}/{receiverId}")
     @ResponseBody
-    public List<PrivateMessage> getChatHistory(@PathVariable Long senderId, @PathVariable Long receiverId){
-        return msgRepo.findChatHistory(senderId, receiverId);
+    public List<PrivateMessage> getChatHistory(@PathVariable Long senderId, @PathVariable Long receiverId,
+            @RequestHeader(value="Authorization",required=false) String authorization) {
+        Long user = chatAccess.identity(authorization);
+        if (!user.equals(senderId) && !user.equals(receiverId)) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN);
+        return chatService.privatePage(user, user.equals(senderId)?receiverId:senderId, null, 50,
+                new com.example.Nagomi.service.ChatMessageService.Filters(null,null,null,null,false)).items();
     }
 
-    // 👇 1. API Lấy lịch sử chat Kênh
     @GetMapping("/api/channels/{channelId}/messages")
     @ResponseBody
-    public List<ChannelMessage> getChannelHistory(@PathVariable Long channelId) {
-        return channelMsgRepo.findByChannelIdOrderByIdAsc(channelId);
+    public List<ChannelMessage> getChannelHistory(@PathVariable Long channelId,
+            @RequestHeader(value="Authorization",required=false) String authorization) {
+        return chatService.channelPage(chatAccess.identity(authorization), channelId, null, 50,
+                new com.example.Nagomi.service.ChatMessageService.Filters(null,null,null,null,false)).items();
     }
-    // 👇 2. WebSocket: Gửi tin nhắn vào Kênh
-    @MessageMapping("/channel-message")
-    public void sendChannelMessage(@Payload ChannelMessage message) {
-        // Lưu vào bảng 'messages'
-        ChannelMessage savedMsg = channelMsgRepo.save(message);
 
-        // Gửi ra topic chung của kênh đó
-        messagingTemplate.convertAndSend(
-                "/topic/channel/" + savedMsg.getChannel().getId(),
-                savedMsg
-        );
+    @MessageMapping("/channel-message")
+    public void sendChannelMessage(@Payload ChannelMessage message, org.springframework.messaging.simp.SimpMessageHeaderAccessor headers) {
+        chatService.sendChannel(chatAccess.identity(headers.getFirstNativeHeader("Authorization")), message.getChannel().getId(),
+                new com.example.Nagomi.dto.request.ChatSendRequest(message.getContent(), message.getType(), message.getDuration(), message.getReplyToId()));
     }
 
     @PutMapping("/api/messages/private/{messageId}")
@@ -86,9 +76,8 @@ public class ChatController {
         if (message == null) return ResponseEntity.notFound().build();
         if (!message.getSenderId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể sửa tin nhắn của mình.");
         if (!"TEXT".equals(message.getType())) return ResponseEntity.badRequest().body("Chỉ hỗ trợ sửa tin nhắn văn bản.");
-        message.setContent(content);
-        message.setEdited(true);
-        return publishPrivateUpdate(msgRepo.save(message), "UPDATE");
+        chatService.validate(new com.example.Nagomi.dto.request.ChatSendRequest(content,"TEXT",null,null));
+        return publishPrivateUpdate(msgRepo.patch(messageId, Map.of("content",content.trim(),"edited",true)), "UPDATE");
     }
 
     @DeleteMapping("/api/messages/private/{messageId}")
@@ -102,6 +91,7 @@ public class ChatController {
         if (!message.getSenderId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể xóa tin nhắn của mình.");
         // Chỉ thông báo xóa sau khi dữ liệu đã được xóa thành công.
         msgRepo.delete(message);
+        inbox.changed(message);
         Map<String, Object> deleted = Map.of("action", "DELETE", "id", messageId);
         messagingTemplate.convertAndSend("/topic/private/" + message.getSenderId(), (Object) deleted);
         messagingTemplate.convertAndSend("/topic/private/" + message.getReceiverId(), (Object) deleted);
@@ -116,9 +106,8 @@ public class ChatController {
         PrivateMessage message = msgRepo.findById(messageId).orElse(null);
         if (userId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
         if (message == null) return ResponseEntity.notFound().build();
-        if (!message.getSenderId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể ghim tin nhắn của mình.");
-        message.setPinned(!message.isPinned());
-        return publishPrivateUpdate(msgRepo.save(message), "UPDATE");
+        if (!message.getSenderId().equals(userId) && !message.getReceiverId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể ghim tin nhắn của mình.");
+        return publishPrivateUpdate(msgRepo.togglePin(messageId), "UPDATE");
     }
 
     @PutMapping("/api/messages/private/{messageId}/reaction")
@@ -130,17 +119,8 @@ public class ChatController {
         if (userId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
         if (message == null) return ResponseEntity.notFound().build();
         if (!userId.equals(message.getSenderId()) && !userId.equals(message.getReceiverId())) return ResponseEntity.status(403).body("Bạn không thuộc cuộc trò chuyện này.");
-        if (emoji == null || emoji.length() > 16) return ResponseEntity.badRequest().body("Emoji không hợp lệ.");
-        try {
-            Map<String, List<Long>> reactions = objectMapper.readValue(message.getReactions() == null ? "{}" : message.getReactions(), new TypeReference<>() {});
-            List<Long> users = reactions.computeIfAbsent(emoji, key -> new java.util.ArrayList<>());
-            if (!users.remove(userId)) users.add(userId);
-            if (users.isEmpty()) reactions.remove(emoji);
-            message.setReactions(objectMapper.writeValueAsString(reactions));
-            return publishPrivateUpdate(msgRepo.save(message), "UPDATE");
-        } catch (Exception error) {
-            return ResponseEntity.internalServerError().body("Không thể cập nhật cảm xúc.");
-        }
+        if (emoji == null || emoji.isBlank() || emoji.length() > 16) return ResponseEntity.badRequest().body("Emoji không hợp lệ.");
+        return publishPrivateUpdate(msgRepo.toggleReaction(messageId, emoji, userId), "UPDATE");
     }
 
     private ResponseEntity<?> publishPrivateUpdate(PrivateMessage message, String action) {
@@ -158,11 +138,12 @@ public class ChatController {
         ChannelMessage message = channelMsgRepo.findById(messageId).orElse(null);
         if (userId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
         if (message == null) return ResponseEntity.notFound().build();
+        var channel = chatAccess.channel(message.getChannel().getId(), userId);
         if (!message.getSender().getId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể sửa tin nhắn của mình.");
         if (!"TEXT".equals(message.getType())) return ResponseEntity.badRequest().body("Chỉ hỗ trợ sửa tin nhắn văn bản.");
-        message.setContent(content);
-        message.setEdited(true);
-        return publishMessageUpdate(channelMsgRepo.save(message), "UPDATE");
+        chatService.validate(new com.example.Nagomi.dto.request.ChatSendRequest(content,"TEXT",null,null));
+        return publishMessageUpdate(channelMsgRepo.patch(messageId, Map.of("content",content.trim(),"edited",true,
+                "mentions",chatService.mentions(content,channel,userId))), "UPDATE");
     }
 
     @DeleteMapping("/api/channels/messages/{messageId}")
@@ -173,9 +154,11 @@ public class ChatController {
         ChannelMessage message = channelMsgRepo.findById(messageId).orElse(null);
         if (userId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
         if (message == null) return ResponseEntity.notFound().build();
+        var channel = chatAccess.channel(message.getChannel().getId(), userId);
         if (!message.getSender().getId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể xóa tin nhắn của mình.");
         Long channelId = message.getChannel().getId();
         channelMsgRepo.delete(message);
+        inbox.changed(message);
         messagingTemplate.convertAndSend("/topic/channel/" + channelId, (Object) Map.of("action", "DELETE", "id", messageId));
         return ResponseEntity.ok().build();
     }
@@ -188,9 +171,9 @@ public class ChatController {
         ChannelMessage message = channelMsgRepo.findById(messageId).orElse(null);
         if (userId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
         if (message == null) return ResponseEntity.notFound().build();
-        if (!message.getSender().getId().equals(userId)) return ResponseEntity.status(403).body("Bạn chỉ có thể ghim tin nhắn của mình.");
-        message.setPinned(!message.isPinned());
-        return publishMessageUpdate(channelMsgRepo.save(message), "UPDATE");
+        var channel = chatAccess.channel(message.getChannel().getId(), userId);
+        if (!chatAccess.canPin(channel,userId,message.getSender().getId())) return ResponseEntity.status(403).body("Bạn chỉ có thể ghim tin nhắn của mình.");
+        return publishMessageUpdate(channelMsgRepo.togglePin(messageId), "UPDATE");
     }
 
     @PutMapping("/api/channels/messages/{messageId}/reaction")
@@ -201,17 +184,9 @@ public class ChatController {
         ChannelMessage message = channelMsgRepo.findById(messageId).orElse(null);
         if (userId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
         if (message == null) return ResponseEntity.notFound().build();
-        if (emoji == null || emoji.length() > 16) return ResponseEntity.badRequest().body("Emoji không hợp lệ.");
-        try {
-            Map<String, List<Long>> reactions = objectMapper.readValue(message.getReactions() == null ? "{}" : message.getReactions(), new TypeReference<>() {});
-            List<Long> users = reactions.computeIfAbsent(emoji, key -> new java.util.ArrayList<>());
-            if (!users.remove(userId)) users.add(userId);
-            if (users.isEmpty()) reactions.remove(emoji);
-            message.setReactions(objectMapper.writeValueAsString(reactions));
-            return publishMessageUpdate(channelMsgRepo.save(message), "UPDATE");
-        } catch (Exception error) {
-            return ResponseEntity.internalServerError().body("Không thể cập nhật cảm xúc.");
-        }
+        var channel = chatAccess.channel(message.getChannel().getId(), userId);
+        if (emoji == null || emoji.isBlank() || emoji.length() > 16) return ResponseEntity.badRequest().body("Emoji không hợp lệ.");
+        return publishMessageUpdate(channelMsgRepo.toggleReaction(messageId, emoji, userId), "UPDATE");
     }
 
     private ResponseEntity<?> publishMessageUpdate(ChannelMessage message, String action) {

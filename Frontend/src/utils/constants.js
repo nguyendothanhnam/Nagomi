@@ -3,7 +3,7 @@ import { Platform } from 'react-native';
 
 // 👇 KHI ĐỔI MẠNG, CHỈ CẦN SỬA SỐ IP Ở DÒNG NÀY LÀ XONG
 // const LAN_IP_ADDRESS = '192.168.1.3';
-const LAN_IP_ADDRESS = '192.168.1.223';
+const LAN_IP_ADDRESS = '192.168.1.5';
 const WEB_HOST = Platform.OS === 'web' && typeof window !== 'undefined'
     ? window.location?.hostname || 'localhost'
     : 'localhost';

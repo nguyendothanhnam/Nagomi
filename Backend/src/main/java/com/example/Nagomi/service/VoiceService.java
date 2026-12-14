@@ -38,8 +38,8 @@ public class VoiceService {
     }
 
     // 3. Lấy danh sách thành viên hiện tại trong một kênh
-    public List<User> getMembers(Long channelId) {
-        return voiceChannels.getOrDefault(channelId, new ArrayList<>());
+    public synchronized List<User> getMembers(Long channelId) {
+        return new ArrayList<>(voiceChannels.getOrDefault(channelId, List.of()));
     }
 
     public Map<Long, List<User>> getAllActiveStatus() {

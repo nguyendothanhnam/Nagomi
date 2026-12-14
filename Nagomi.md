@@ -109,10 +109,54 @@ Trên Windows có thể dùng `mvnw.cmd spring-boot:run`.
 
 ## Cấu hình
 
+### Chat: reaction, ghim, mention, tìm kiếm và tin chưa đọc
+
+- Reaction đã được nối vào cả chat riêng và khung chat nhúng. Chip hiển thị số lượt và trạng thái người dùng đã chọn; thay đổi reaction và ghim dùng transaction để không ghi đè các trường tin nhắn khác. Trong DM, hai người tham gia có thể ghim; trong kênh, người gửi hoặc OWNER/ADMIN có thể ghim.
+- Nút ghim mở danh sách tin đã ghim. Nút tìm kiếm truy vấn backend, có lọc người gửi và ngày (YYYY-MM-DD), tải tiếp kết quả và nhảy đến ngữ cảnh tin gốc. Lịch sử mặc định tải 30 tin, sau đó tải trang cũ hơn bằng con trỏ ID.
+- Tìm kiếm là đối sánh chuỗi có hỗ trợ bỏ dấu, được backend quét tối đa 1.000 tin mỗi yêu cầu. Nếu chưa quét hết lịch sử, API vẫn trả con trỏ dù trang không có kết quả; bấm tiếp tục tìm để đi sâu hơn. Chưa dùng dịch vụ full-text search bên ngoài.
+- Nhập `@` trong kênh để chọn thành viên. Nội dung lưu dạng `@[tên](ID)`; backend tự xác định các ID thuộc máy chủ, loại trùng và loại chính người gửi khỏi danh sách thông báo. Mention hiện gửi thông báo khi tạo tin mới, không phát lại thông báo khi chỉnh sửa.
+- Hộp thư và badge chưa đọc được lưu ở `chat_inbox`, mốc `lastReadId` tăng đơn điệu trong transaction. Không tự đánh dấu đã đọc khi ứng dụng ở nền, route không được chọn, đang xem ngữ cảnh lịch sử hoặc đã cuộn khỏi tin mới nhất. Badge không tính tin do chính người dùng gửi. Các thiết bị khác nhận sự kiện READ để tải lại bộ đếm.
+- Client nghe `/topic/chat.inbox.{userId}` để nhận thông báo trong ứng dụng và có thể mở cuộc trò chuyện từ thông báo/hộp thư. Đây chưa phải push notification khi ứng dụng bị đóng. Các topic private, channel và inbox đều xác minh JWT/quyền đăng ký; client không thể SEND trực tiếp vào các topic đó.
+- Lần đầu dùng tính năng, backend khám phá hội thoại riêng cũ một lần và lưu cờ tại `chat_inbox_users`. Tin cũ chưa có mốc đọc được tính là chưa đọc; khi mở và nhìn thấy tin mới nhất, mốc được cập nhật. Bản ghi cũ không cần có trường mentions để tiếp tục đọc/tìm kiếm.
+
+Các truy vấn phân trang và tổng hợp chưa đọc cần composite index Firestore. File cấu hình đã có tại `Backend/firestore.indexes.json` và `Backend/firebase.json`. Từ thư mục `Backend`, dùng Firebase CLI đã đăng nhập và có quyền trên dự án đích:
+
+```powershell
+firebase deploy --only firestore:indexes --project <firebase-project-id>
+```
+
+Triển khai `Backend/firestore.indexes.json` bằng tài khoản có quyền quản lý index để phân trang hiệu quả. Khi Firestore báo thiếu composite index, backend đọc các tin thuộc đúng cuộc trò chuyện/kênh rồi lọc và sắp xếp để lịch sử, tìm kiếm và số chưa đọc vẫn hoạt động. Cách dự phòng này đọc nhiều tài liệu hơn truy vấn có index; các lỗi kết nối hoặc quyền truy cập vẫn được trả về, không chuyển thành danh sách rỗng. Tài khoản backend hiện đọc được dữ liệu nhưng không có quyền tạo index.
+
+Sau khi nâng cấp Expo/React Native hoặc thêm module native, phải build và cài lại APK development; chỉ khởi động lại Metro không cập nhật phần native trong APK cũ. Lỗi khởi động `globalThis.expo.EventEmitter` có thể xuất hiện khi APK cũ chạy JavaScript của SDK mới. Dùng profile `development` trong `Frontend/eas.json` để build APK, sau đó chạy `npm run start:dev -- --clear` và mở dự án bằng bản Nagomi vừa cài.
+
+Kiểm chứng tự động:
+
+```powershell
+cd Backend
+.\mvnw.cmd "-Dtest=*Tests,!NagomiApplicationTests" test
+cd ..\Frontend
+node --test scripts/chat-features.test.mjs scripts/chat-model.test.mjs scripts/music-sync.test.mjs
+node node_modules/expo/bin/cli export --platform web --output-dir .chat-qa/chat-features-export
+node scripts/check-chat-features.cjs
+```
+
+Kiểm tra trình duyệt dùng Chrome/Edge và hồ sơ tạm riêng, HTTP/STOMP giả lập; không truy cập Firebase hoặc hồ sơ trình duyệt đang dùng. Cần kiểm tra thêm trên Firebase thật sau khi tạo index và trên Android/iOS development build.
+
 - Cấu hình địa chỉ API và WebSocket của frontend trong `Frontend/src/utils/constants.js`.
 - Cấu hình Firebase Project ID và các thuộc tính Spring trong `Backend/src/main/resources/application.properties`.
 - Không đưa mật khẩu, khóa JWT hoặc thông tin nhạy cảm vào mã nguồn hay tài liệu công khai.
 
 ## Trạng thái
+
+### Nhạc trong kênh thoại
+
+- Người điều khiển đầu tiên trở thành DJ. DJ hoặc OWNER/ADMIN có thể bật chế độ chỉ DJ điều khiển; khi DJ rời phòng, backend chọn một thành viên còn lại. Âm lượng và nút tắt nhạc chỉ tác động trên máy của người nghe.
+- Backend quản lý hàng đợi, bài trước/sau, xáo trộn, lặp một bài và lặp danh sách. Dùng nút mũi tên trên từng bài để thay đổi thứ tự. Khi mọi người rời phòng, nhạc tạm dừng.
+- Mỗi lệnh điều khiển có phiên bản trạng thái; lệnh cũ trả về HTTP 409 và ứng dụng tải lại trạng thái. Ứng dụng hiệu chỉnh tiến độ mỗi 10 giây và khi trở lại từ nền; sai lệch nhỏ dưới 1,5 giây không gây tua lại liên tục.
+- Thời lượng được lấy từ trình phát khi một người tải được bài lần đầu và lưu vào Firestore. Backend tự chuyển bài theo thời lượng này, không chờ sự kiện hết bài từ một máy được chọn. Nguồn không tải được hoặc không có thời lượng cần được thử lại hoặc chuyển bài thủ công.
+- Danh sách bài và thời lượng được lưu trong Firestore. Thứ tự hàng đợi đã chỉnh, DJ, chế độ lặp và tiến độ phát đang nằm trong bộ nhớ của một backend; khởi động lại sẽ đặt lại phiên. Chưa hỗ trợ chia sẻ trạng thái nhạc giữa nhiều backend.
+- Khởi động lại backend và tải lại frontend cùng phiên bản sau thay đổi này. API nhạc và đăng ký topic nhạc yêu cầu JWT; thao tác vào kênh thoại cũng xác minh danh tính. Link nhạc phải là nguồn audio trực tiếp hoặc file đã tải lên.
+
+Kiểm tra nhanh với hai tài khoản: phát một bài rồi vào kênh bằng tài khoản thứ hai; kiểm tra tiến độ, tua/tạm dừng, bật chế độ DJ, thử thao tác từ người nghe, giảm âm lượng riêng, đổi thứ tự, xóa bài đang phát và rời kênh bằng tài khoản DJ. Cần thử thêm trên development build Android/iOS để xác nhận âm thanh nền và mạng thực tế.
 
 Repo hiện có các thành phần frontend và backend cùng các luồng chức năng chính cho tài khoản, bạn bè, server, nhắn tin và thoại. Hãy xem mã nguồn và cấu hình môi trường hiện tại để xác nhận tính năng cụ thể trước khi triển khai hoặc phát hành.

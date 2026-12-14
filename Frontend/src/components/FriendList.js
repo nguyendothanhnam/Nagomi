@@ -22,12 +22,13 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import UserService from '../services/UserService';
 import Avatar from './Avatar';
+import UnreadBadge from './UnreadBadge';
 import { uniqueById } from '../utils/uniqueById';
 
 const { width } = Dimensions.get('window');
 
 // Item Bạn bè
-const FriendItem = ({ friend, onPress, onOptionPress }) => (
+const FriendItem = ({ friend, onPress, onOptionPress, unread = 0 }) => (
     <TouchableOpacity style={styles.friendItem} onPress={onPress}>
         <Avatar uri={friend.avatarUrl} name={friend.username} size={40} style={{ marginRight: 10 }} />
         <View style={{ flex: 1 }}>
@@ -37,6 +38,7 @@ const FriendItem = ({ friend, onPress, onOptionPress }) => (
                 {friend.status === 'ONLINE' ? 'Online' : 'Offline'}
             </Text>
         </View>
+        <UnreadBadge count={unread} />
         <TouchableOpacity style={styles.moreBtn} onPress={() => onOptionPress(friend)} accessibilityRole="button" accessibilityLabel={`Tùy chọn bạn bè ${friend.username || 'Không tên'}`}>
             <Ionicons name="ellipsis-vertical" size={20} color="#b9bbbe" />
         </TouchableOpacity>
@@ -84,7 +86,7 @@ const ServerInviteItem = ({ invite, onRespond }) => (
         </View>
     </View>
 );
-export default function FriendList({ navigation, onDataChange, onOpenChat, embedded = false }) {
+export default function FriendList({ navigation, onDataChange, onOpenChat, embedded = false, unreadCounts = {} }) {
     const [currentUser, setCurrentUser] = useState(null);
     const [friends, setFriends] = useState([]);
     const presenceUpdates = useRef(new Map());
@@ -344,7 +346,7 @@ export default function FriendList({ navigation, onDataChange, onOpenChat, embed
             <FlatList
                 data={filteredFriends}
                 keyExtractor={(item) => `friend-${item.id}`}
-                renderItem={({ item }) => <FriendItem friend={item} onPress={() => handleChat(item)} onOptionPress={handleOptionPress} />}
+                renderItem={({ item }) => <FriendItem friend={item} unread={unreadCounts[String(item.id)] || 0} onPress={() => handleChat(item)} onOptionPress={handleOptionPress} />}
                 ListEmptyComponent={<Text style={styles.emptyText}>{searchQuery ? "Không tìm thấy kết quả." : "Chưa có bạn bè nào."}</Text>}
                 refreshControl={
                     <RefreshControl

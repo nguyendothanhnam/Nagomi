@@ -30,4 +30,5 @@ public class ChannelMessage {
     private Long replyToId;
 
     private String reactions = "{}";
+    private java.util.List<Long> mentions = java.util.List.of();
 }

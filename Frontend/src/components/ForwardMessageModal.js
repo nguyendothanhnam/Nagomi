@@ -17,7 +17,22 @@ export default function ForwardMessageModal({ message, myId, onClose, onSend }) 
     const [retry, setRetry] = useState(0);
     const [sent, setSent] = useState([]);
     const sentTargets = useRef(new Set());
+    const [sendingTargets, setSendingTargets] = useState([]);
+    const sendingRef = useRef(new Set());
+    const generation = useRef(0);
+    const forward = async target => {
+        const key = `${target.type}:${target.id}`;
+        if (sendingRef.current.has(key) || sentTargets.current.has(key)) return;
+        const version = generation.current;
+        sendingRef.current.add(key); setSendingTargets(previous => [...previous, key]);
+        try {
+            if (await onSend(target) && version === generation.current) { sentTargets.current.add(key); setSent(previous => [...previous, key]); }
+        } finally {
+            if (version === generation.current) { sendingRef.current.delete(key); setSendingTargets(previous => previous.filter(item => item !== key)); }
+        }
+    };
     useEffect(() => {
+        generation.current++; sendingRef.current.clear(); setSendingTargets([]);
         if (!message) return;
         let active = true;
         setLoading(true); setError(''); setSent([]); sentTargets.current.clear(); setServerId(null); setQuery('');
@@ -60,7 +75,7 @@ export default function ForwardMessageModal({ message, myId, onClose, onSend }) 
             {(loading || channelsLoading) && <ActivityIndicator color="#5865F2" />}
             <ScrollView style={styles.list}>{filtered.map(target => {
                 const key = `${target.type}:${target.id}`;
-                return <View key={key} style={styles.row}><Avatar name={target.name} uri={target.avatarUrl} size={32} /><Text style={styles.name} numberOfLines={1}>{target.type === 'CHANNEL' ? '# ' : ''}{target.name}</Text><TouchableOpacity disabled={sent.includes(key)} onPress={() => { if (!sentTargets.current.has(key) && onSend(target)) { sentTargets.current.add(key); setSent(previous => [...previous, key]); } }} accessibilityRole="button" accessibilityLabel={`Chuyển tiếp tới ${target.name}`}><Text style={styles.link}>{sent.includes(key) ? 'Đã gửi' : 'Gửi'}</Text></TouchableOpacity></View>;
+                return <View key={key} style={styles.row}><Avatar name={target.name} uri={target.avatarUrl} size={32} /><Text style={styles.name} numberOfLines={1}>{target.type === 'CHANNEL' ? '# ' : ''}{target.name}</Text><TouchableOpacity disabled={sent.includes(key) || sendingTargets.includes(key)} onPress={() => forward(target)} accessibilityRole="button" accessibilityLabel={`Chuyển tiếp tới ${target.name}`}><Text style={styles.link}>{sent.includes(key) ? 'Đã gửi' : sendingTargets.includes(key) ? 'Đang gửi…' : 'Gửi'}</Text></TouchableOpacity></View>;
             })}{!loading && !channelsLoading && !filtered.length && <Text style={styles.preview}>Không có người hoặc kênh phù hợp.</Text>}</ScrollView>
         </View></View>
     </Modal>;

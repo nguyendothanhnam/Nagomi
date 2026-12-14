@@ -2,7 +2,7 @@ import { notify as showNotice } from '../utils/notifications';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { isRunningInExpoGo } from 'expo';
 import * as DocumentPicker from 'expo-document-picker';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import SockJS from 'sockjs-client';
 import { Stomp } from 'stompjs/lib/stomp';
 import {
@@ -21,6 +21,7 @@ import Avatar from '../components/Avatar';
 import { playVoiceSound } from '../utils/voiceSounds';
 import UserService from '../services/UserService';
 import { BASE_URL_IMG, SOCKET_URL } from '../utils/constants';
+import { isOlderMusicState, musicTargetSeconds, orderMusicQueue } from '../utils/musicSync';
 
 // Web dùng API trình duyệt; chỉ development build mới nạp module native.
 const isExpoGo = isRunningInExpoGo();
@@ -35,6 +36,13 @@ const webrtc = Platform.OS === 'web' ? {
 } : isExpoGo ? {} : require('react-native-webrtc');
 const { mediaDevices, RTCPeerConnection, RTCIceCandidate, RTCSessionDescription, RTCRtpReceiver, MediaStream, RTCView, ScreenCapturePickerView } = webrtc;
 const InCallManager = Platform.OS === 'web' || isExpoGo ? null : require('react-native-incall-manager').default;
+
+const musicRequestError = (error) => {
+    if (error?.response?.status === 401) return 'Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.';
+    if (error?.response?.status === 403) return 'Bạn cần tham gia kênh và có quyền DJ để thực hiện thao tác này.';
+    if (error?.response?.status === 409) return 'Có người vừa thay đổi nhạc. Đã cập nhật trạng thái, hãy thử lại.';
+    return error?.response?.data?.detail || error?.response?.data?.reason || 'Không kết nối được nhạc trong kênh. Hãy thử lại.';
+};
 
 // Native stream được đăng ký bất đồng bộ; chỉ gắn renderer sau khi có kích thước.
 function NativeChannelVideo({ streamURL, mirror = false, objectFit = 'cover', debugId, onLayout, onDimensionsChange }) {
@@ -128,11 +136,19 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
     const musicSeekBar = useRef({ width: 0, startX: 0, startPosition: 0, draft: 0, dragging: false });
     const musicPendingSeek = useRef(null);
     const musicSeeking = useRef(false);
-    const musicSourceRef = useRef(null);
     const musicPlaybackIntent = useRef(false);
     const musicLoopRef = useRef(false);
-    const musicMembersRef = useRef([]);
-    const musicFinishHandled = useRef(false);
+    const [musicRoom, setMusicRoom] = useState({ queue: [], djOnly: false, djId: null, repeatAll: false });
+    const [musicAdmin, setMusicAdmin] = useState(false);
+    const musicAdminRef = useRef(false);
+    const [musicVolume, setMusicVolume] = useState(1);
+    const musicVolumeRef = useRef(1);
+    const musicStateRef = useRef({ revision: -1, serverTime: 0, queue: [] });
+    const musicClockOffset = useRef(0);
+    const musicCommandPending = useRef(false);
+    const musicDurationReported = useRef(null);
+    const canControlMusic = !musicRoom.djOnly || musicAdmin || String(musicRoom.djId) === String(currentUser.id);
+    const canManageDj = musicAdmin || musicRoom.djId == null || String(musicRoom.djId) === String(currentUser.id);
 
     const [currentMusic, setCurrentMusic] = useState({ url: null, title: null });
     const [isMicMuted, setIsMicMuted] = useState(false);
@@ -208,10 +224,6 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
     const isMounted = useRef(true); // 🛑 CÁI PHANH KHẨN CẤP
     const playlistRef = useRef([]);
     playlistRef.current = playlist; // Luôn cập nhật danh sách mới nhất vào Ref
-    const currentMusicRef = useRef(currentMusic);
-    useEffect(() => {
-        currentMusicRef.current = currentMusic;
-    }, [currentMusic]);
 
     // --- 1. XỬ LÝ DỌN DẸP KHI RỜI MÀN HÌNH ---
     // Hộp thoại hệ thống hoặc chuyển app không phải là rời kênh.
@@ -338,7 +350,11 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
         if (isMounted.current && mountVersion === voiceMountVersion.current) connectVoiceSocket();
     };
 
-    const connectVoiceSocket = () => {
+    const connectVoiceSocket = async () => {
+        if (stopped.current) return;
+        let token;
+        try { token = await UserService.getToken(); }
+        catch (_) { scheduleReconnect(); return; }
         if (stopped.current) return;
         const socket = new SockJS(SOCKET_URL);
         const client = Stomp.over(socket);
@@ -349,6 +365,7 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
             retryCount.current = 0;
             voiceSessionVersion.current += 1;
             screenShareRevision.current = 0;
+            musicStateRef.current = { revision: -1, serverTime: 0, queue: [] };
             setConnectionStatus('CONNECTED');
             client.subscribe(`/topic/voice.members.${channelId}`, message => {
                 if (stopped.current || stompClient.current !== client) return;
@@ -363,7 +380,6 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                     hasJoinedVoice.current = true;
                 }
                 previousRoster.current = nextIds;
-                musicMembersRef.current = roster;
                 setMembers(roster);
                 syncPeers(roster);
                 sendMediaState();
@@ -373,15 +389,15 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
             });
             client.subscribe(`/topic/music.${channelId}`, message => {
                 if (!stopped.current && stompClient.current === client) handleMusicCommand(JSON.parse(message.body));
-            });
+            }, { Authorization: `Bearer ${token}` });
             client.subscribe(`/topic/music.sync.${channelId}`, message => {
                 if (!stopped.current && stompClient.current === client) handleMusicSync(JSON.parse(message.body));
-            });
-            client.send(`/app/voice.join/${channelId}`, {}, JSON.stringify(currentUser));
+            }, { Authorization: `Bearer ${token}` });
+            client.send(`/app/voice.join/${channelId}`, { Authorization: `Bearer ${token}` }, JSON.stringify(currentUser));
             UserService.updateStatus(currentUser.id, 'ONLINE').catch(error => console.warn('[Voice] Không cập nhật được Online:', error.message));
             sendVoiceSignal({ from: currentUser.id, to: 'all', type: 'screen-share-query' });
             setTimeout(() => {
-                if (isMounted.current && client.connected) client.send(`/app/music.control/${channelId}`, {}, JSON.stringify({ action: 'REQUEST_SYNC', sender: currentUser.username }));
+                if (isMounted.current && client.connected) refreshMusicState();
             }, 1200);
         }, error => {
             if (stopped.current || stompClient.current !== client) return;
@@ -1469,22 +1485,33 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
         return Math.floor(value / 60) + ':' + String(value % 60).padStart(2, '0');
     };
 
+    const refreshMusicState = async () => {
+        try {
+            const { state: data, clockOffset } = await UserService.getMusicState(channelId);
+            if (!isMounted.current || stopped.current) return;
+            musicClockOffset.current = clockOffset;
+            await handleMusicSync(data);
+        } catch (error) {
+            if (isMounted.current && !stopped.current) setMusicError(musicRequestError(error));
+        }
+    };
+
     const applyPendingMusicSeek = async (player) => {
         if (!player?.isLoaded || musicSound.current !== player || !musicPendingSeek.current || musicSeeking.current) return;
         musicSeeking.current = true;
         const pending = musicPendingSeek.current;
         musicPendingSeek.current = null;
         try {
-            const target = player.duration > 0
-                ? (musicLoopRef.current ? pending.position % player.duration : Math.min(pending.position, player.duration))
-                : pending.position;
-            await player.seekTo(Math.max(0, target));
+            let target = musicTargetSeconds(pending, Date.now(), musicClockOffset.current);
+            if (player.duration > 0) target = pending.loop ? target % player.duration : Math.min(target, player.duration);
+            const force = pending.transportRevision !== pending.previousTransportRevision || !player.playing !== !musicPlaybackIntent.current;
+            if (force || Math.abs(player.currentTime - target) > 1.5) await player.seekTo(Math.max(0, target));
             if (musicSound.current !== player || stopped.current || musicPendingSeek.current) return;
             if (musicPlaybackIntent.current) player.play();
             else player.pause();
         } catch (error) {
             if (isMounted.current && musicSound.current === player) {
-                setMusicError('Không thể tua hoặc phát bài hát. Hãy kiểm tra nguồn âm thanh.');
+                setMusicError(error.message);
                 setMusicLoading(false);
             }
         } finally {
@@ -1494,42 +1521,52 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
     };
 
     const handleMusicSync = async (data) => {
-        if (!data.url || !isMounted.current || stopped.current) return;
+        if (!isMounted.current || stopped.current || isOlderMusicState(data, musicStateRef.current)) return;
+        const previous = musicStateRef.current;
+        musicStateRef.current = data;
+        setMusicRoom(data);
+        if (typeof data.administrator === 'boolean') {
+            musicAdminRef.current = data.administrator;
+            setMusicAdmin(data.administrator);
+        }
+        const ordered = orderMusicQueue(playlistRef.current, data.queue || []);
+        playlistRef.current = ordered;
+        setPlaylist(ordered);
+        if (!data.url) {
+            musicPlaybackIntent.current = false;
+            musicPendingSeek.current = null;
+            musicSound.current?.remove();
+            musicSound.current = null;
+            musicSoundUrl.current = null;
+            setCurrentMusic({ url: null, title: null });
+            setMusicDuration(0); setMusicPosition(0); setIsMusicPlaying(false); setMusicLoading(false);
+            return;
+        }
         const sourceError = musicSourceError(data.url);
         if (sourceError) {
             musicPlaybackIntent.current = false;
             musicPendingSeek.current = null;
             musicSound.current?.pause();
-            setMusicError(sourceError);
-            setIsMusicPlaying(false);
-            setMusicLoading(false);
+            setMusicError(sourceError); setIsMusicPlaying(false); setMusicLoading(false);
             return;
         }
         try {
             await voiceAudioReady.current;
-            if (!isMounted.current || stopped.current) return;
-            musicSourceRef.current = data.url;
+            if (!isMounted.current || stopped.current || musicStateRef.current !== data) return;
             const cleanUrl = data.url.startsWith('http') ? data.url : BASE_URL_IMG + data.url;
             const playing = data.playing === true || data.isPlaying === true;
             musicPlaybackIntent.current = playing;
             musicLoopRef.current = data.loop === true;
             setMusicLoop(musicLoopRef.current);
-            currentMusicRef.current = { url: cleanUrl, title: data.title };
-            setCurrentMusic(currentMusicRef.current);
-            setMusicError('');
+            setCurrentMusic({ url: cleanUrl, title: data.title });
             let player = musicSound.current;
             if (!player || musicSoundUrl.current !== cleanUrl) {
                 player?.remove();
                 musicPendingSeek.current = null;
-                musicFinishHandled.current = false;
-                setMusicDuration(0);
-                setMusicPosition(0);
-                setMusicLoading(true);
-                if (__DEV__) {
-                    const source = new URL(cleanUrl);
-                    console.log('[Nhạc] Tải nguồn:', Platform.OS, source.origin + source.pathname);
-                }
+                musicDurationReported.current = null;
+                setMusicError(''); setMusicDuration(0); setMusicPosition(0); setMusicLoading(true);
                 player = createAudioPlayer({ uri: cleanUrl }, { updateInterval: 250, keepAudioSessionActive: true });
+                player.volume = musicVolumeRef.current;
                 musicSound.current = player;
                 musicSoundUrl.current = cleanUrl;
                 player.addListener('playbackStatusUpdate', status => {
@@ -1537,94 +1574,117 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                 });
             }
             player.loop = musicLoopRef.current;
-            musicPendingSeek.current = { position: Math.max(0, Number(data.position) || 0) / 1000 };
+            musicPendingSeek.current = { ...data, previousTransportRevision: previous.transportRevision };
             if (!playing) player.pause();
             await applyPendingMusicSeek(player);
         } catch (error) {
-            if (isMounted.current) {
-                setMusicError('Không phát được nhạc: ' + error.message);
-                setIsMusicPlaying(false);
-                setMusicLoading(false);
+            if (isMounted.current && musicStateRef.current === data) {
+                setMusicError(error.message); setIsMusicPlaying(false); setMusicLoading(false);
             }
         }
     };
 
     const handleMusicCommand = async (data) => {
-        if (data.action === 'REFRESH_LIST') return loadChannelMusic();
-        // Giữ tương thích lệnh phát/tạm dừng cũ khi backend chưa khởi động lại.
-        if (data.action === 'PLAY' || data.action === 'PAUSE') {
-            return handleMusicSync({ ...data, playing: data.action === 'PLAY', loop: musicLoopRef.current });
+        if (data.action === 'REFRESH_LIST') {
+            try { await loadChannelMusic(); } catch (error) { setMusicError(musicRequestError(error)); }
         }
     };
 
-    const onPlaybackStatusUpdate = (ps) => {
+    const onPlaybackStatusUpdate = (status) => {
         if (!isMounted.current || stopped.current) return;
-        if (ps.error) {
-            console.warn('[Nhạc] Lỗi phát native:', ps.error);
-            setMusicError('Không tải được âm thanh: ' + String(ps.error));
-            setMusicLoading(false);
-            setIsMusicPlaying(false);
+        if (status.error) {
+            setMusicError(String(status.error)); setMusicLoading(false); setIsMusicPlaying(false);
             return;
         }
-        setMusicDuration(Number(ps.duration) || 0);
-        setMusicPosition(Number(ps.currentTime) || 0);
-        setMusicLoading(!ps.isLoaded || ps.isBuffering);
-        setIsMusicPlaying(ps.playing);
-        if (ps.isLoaded && musicPendingSeek.current) applyPendingMusicSeek(musicSound.current);
-        if (ps.playing) musicFinishHandled.current = false;
-        if (ps.didJustFinish && !musicLoopRef.current && !musicFinishHandled.current) {
-            musicFinishHandled.current = true;
-            // Chỉ một thành viên chuyển bài, tránh mỗi máy phát một lệnh.
-            const leader = musicMembersRef.current.reduce((id, user) => Math.max(id, Number(user.id)), 0);
-            if (leader === Number(currentUser.id)) playNextSong(1, true);
+        setMusicDuration(Number(status.duration) || 0);
+        setMusicPosition(Number(status.currentTime) || 0);
+        setMusicLoading(!status.isLoaded || status.isBuffering);
+        setIsMusicPlaying(status.playing);
+        if (status.isLoaded && musicPendingSeek.current) applyPendingMusicSeek(musicSound.current);
+        const state = musicStateRef.current;
+        const key = `${state.musicId}:${state.revision}`;
+        const mayReportDuration = !state.djOnly || musicAdminRef.current || String(state.djId) === String(currentUser.id);
+        if (mayReportDuration && status.isLoaded && status.duration > 0 && !state.duration && state.musicId != null && musicDurationReported.current !== key) {
+            musicDurationReported.current = key;
+            UserService.controlMusic(channelId, {
+                action: 'DURATION', musicId: state.musicId, revision: state.revision,
+                duration: Math.round(status.duration * 1000),
+            }).then(handleMusicSync).catch(error => {
+                if (isMounted.current && !stopped.current) setMusicError(musicRequestError(error));
+            });
         }
     };
 
-    const sendMusicControl = (action, url = null, title = null, options = {}) => {
-        if (!stompClient.current?.connected) {
-            setMusicError('Chưa kết nối kênh. Hãy đợi kết nối lại.');
-            return;
-        }
-        const activeMusic = currentMusicRef.current;
-        const sourceUrl = url || musicSourceRef.current || playlistRef.current[0]?.url;
-        const sourceTitle = title || activeMusic.title || playlistRef.current[0]?.title;
-        if (!sourceUrl) return;
-        const sourceError = musicSourceError(sourceUrl);
-        if (sourceError) { setMusicError(sourceError); return; }
-        const player = musicSound.current;
-        const restart = action === 'PLAY' && player?.duration > 0 && player.currentTime >= player.duration - 0.1;
-        const position = options.position ?? (url || restart ? 0 : Math.round((player?.currentTime || 0) * 1000));
-        stompClient.current.send('/app/music.control/' + channelId, {}, JSON.stringify({
-            action, url: sourceUrl, title: sourceTitle, position,
-            loop: options.loop ?? musicLoopRef.current,
-            sender: currentUser.username,
-        }));
+    const sendMusicControl = async (action, options = {}) => {
+        if (musicCommandPending.current || stopped.current) return;
+        if (!stompClient.current?.connected) { setMusicError(musicRequestError(null)); return; }
+        const state = musicStateRef.current;
+        const musicId = state.musicId ?? playlistRef.current[0]?.id;
+        musicCommandPending.current = true;
+        try {
+            const data = await UserService.controlMusic(channelId, {
+                action, musicId, revision: state.revision, ...options,
+            });
+            if (!stopped.current) { setMusicError(''); await handleMusicSync(data); }
+        } catch (error) {
+            if (error.response?.status === 409) await refreshMusicState();
+            if (isMounted.current && !stopped.current) setMusicError(musicRequestError(error));
+        } finally { musicCommandPending.current = false; }
     };
+
+    const changeMusicVolume = (value) => {
+        const volume = Math.max(0, Math.min(1, Math.round(value * 10) / 10));
+        musicVolumeRef.current = volume;
+        setMusicVolume(volume);
+        if (musicSound.current) musicSound.current.volume = volume;
+    };
+
+    const retryMusic = async () => {
+        musicPendingSeek.current = null;
+        musicSound.current?.remove();
+        musicSound.current = null;
+        musicSoundUrl.current = null;
+        musicDurationReported.current = null;
+        musicStateRef.current = { ...musicStateRef.current, serverTime: 0 };
+        setMusicError('');
+        await refreshMusicState();
+    };
+
+    const moveMusic = (id, direction) => {
+        const queue = playlistRef.current.map(item => item.id);
+        const index = queue.indexOf(id);
+        const target = index + direction;
+        if (index < 0 || target < 0 || target >= queue.length) return;
+        [queue[index], queue[target]] = [queue[target], queue[index]];
+        sendMusicControl('REORDER', { queue });
+    };
+
+    const refreshMusicOnTimer = useEffectEvent(() => {
+        if (!stopped.current && stompClient.current?.connected) refreshMusicState();
+    });
+    useEffect(() => {
+        if (isPreview) return undefined;
+        const timer = setInterval(() => refreshMusicOnTimer(), 10000);
+        const subscription = AppState.addEventListener('change', state => { if (state === 'active') refreshMusicOnTimer(); });
+        return () => { clearInterval(timer); subscription.remove(); };
+    }, [channelId]);
 
     const seekMusic = (seconds) => {
+        if (!canControlMusic) return;
         if (!musicSound.current?.isLoaded || !musicSound.current?.duration) return;
         const position = Math.max(0, Math.min(musicSound.current.duration, seconds));
-        sendMusicControl('SEEK', null, null, { position: Math.round(position * 1000) });
+        sendMusicControl('SEEK', { position: Math.round(position * 1000) });
     };
 
     const loadChannelMusic = async () => {
         const data = await UserService.getChannelPlaylist(channelId);
         if (!isMounted.current || stopped.current) return;
-        playlistRef.current = data;
-        setPlaylist(data);
+        const ordered = orderMusicQueue(data, musicStateRef.current.queue || []);
+        playlistRef.current = ordered;
+        setPlaylist(ordered);
     };
 
-    const playNextSong = (direction = 1, automatic = false) => {
-        const list = playlistRef.current;
-        if (!list.length) return;
-        const currentIndex = list.findIndex(item => (item.url.startsWith('http') ? item.url : BASE_URL_IMG + item.url) === currentMusicRef.current.url);
-        if (automatic && currentIndex === list.length - 1) {
-            sendMusicControl('PAUSE');
-            return;
-        }
-        const index = currentIndex < 0 ? 0 : (currentIndex + direction + list.length) % list.length;
-        sendMusicControl('PLAY', list[index].url, list[index].title);
-    };
+    const playNextSong = (direction = 1) => sendMusicControl(direction < 0 ? 'PREVIOUS' : 'NEXT');
 
     const addMusicToChannel = async () => {
         try {
@@ -1639,11 +1699,10 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                         url: serverFileName,
                         uploadedBy: currentUser.username
                     });
-                    stompClient.current.send(`/app/music.control/${channelId}`, {}, JSON.stringify({ action: 'REFRESH_LIST' }));
-                    loadChannelMusic();
+                    await loadChannelMusic();
                 }
             }
-        } catch (err) { showNotice("Lỗi", "Không thể tải file."); } finally { setIsUploading(false); }
+        } catch (error) { showNotice('Lỗi', musicRequestError(error)); } finally { if (isMounted.current) setIsUploading(false); }
     };
 
     const addMusicViaLink = async () => {
@@ -1658,15 +1717,14 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
             } else {
                 await UserService.addMusicToChannel(channelId, { title, url, uploadedBy: currentUser.username });
             }
-            stompClient.current?.connected && stompClient.current.send('/app/music.control/' + channelId, {}, JSON.stringify({ action: 'REFRESH_LIST' }));
             await loadChannelMusic();
             setLinkModalVisible(false);
             setEditingMusic(null);
             setMusicLink('');
             setMusicTitle('');
             setMusicError('');
-        } catch (_) {
-            setMusicError('Không lưu được bài hát. Hãy kiểm tra kết nối và thử lại.');
+        } catch (error) {
+            if (isMounted.current && !stopped.current) setMusicError(musicRequestError(error));
         } finally {
             if (isMounted.current) setIsUploading(false);
         }
@@ -1749,12 +1807,7 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
             try {
                 const success = await UserService.deleteChannelMusic(channelId, musicId);
                 if (success) {
-                    if (stompClient.current) {
-                        stompClient.current.send(`/app/music.control/${channelId}`, {}, JSON.stringify({
-                            action: 'REFRESH_LIST'
-                        }));
-                    }
-                    loadChannelMusic();
+                    await loadChannelMusic();
                 }
             } catch (error) {
                 console.error("Lỗi xóa nhạc:", error);
@@ -1948,7 +2001,12 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                     </View>
                 </View>
                 {musicLoading && <Text style={styles.musicHint}>Đang tải âm thanh...</Text>}
-                {!!musicError && <Text style={styles.musicError}>{musicError}</Text>}
+                {!!musicError && <View>
+                    <Text style={styles.musicError}>{musicError}</Text>
+                    <TouchableOpacity style={styles.musicOptionButton} onPress={retryMusic} accessibilityLabel="Thử tải lại nhạc">
+                        <Text style={styles.musicOptionText}>Thử lại</Text>
+                    </TouchableOpacity>
+                </View>}
                 <View
                     style={styles.musicSeekTouch}
                     accessibilityRole="adjustable"
@@ -1957,8 +2015,8 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                     accessibilityActions={[{ name: 'increment', label: 'Tiến 10 giây' }, { name: 'decrement', label: 'Lùi 10 giây' }]}
                     onAccessibilityAction={event => seekMusic(musicPosition + (event.nativeEvent.actionName === 'increment' ? 10 : -10))}
                     onLayout={event => { musicSeekBar.current.width = event.nativeEvent.layout.width; }}
-                    onStartShouldSetResponder={() => musicDuration > 0}
-                    onMoveShouldSetResponder={() => musicDuration > 0}
+                    onStartShouldSetResponder={() => canControlMusic && musicDuration > 0}
+                    onMoveShouldSetResponder={() => canControlMusic && musicDuration > 0}
                     onResponderGrant={event => {
                         const bar = musicSeekBar.current;
                         bar.dragging = true;
@@ -1989,47 +2047,68 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                     <Text style={styles.musicHint}>{formatMusicTime(musicDuration)}</Text>
                 </View>
                 <View style={styles.controls}>
-                    <TouchableOpacity style={styles.controlBtn} onPress={() => playNextSong(-1)} accessibilityLabel="Bài trước">
+                    <TouchableOpacity disabled={!canControlMusic} style={[styles.controlBtn, !canControlMusic && styles.disabledControl]} onPress={() => playNextSong(-1)} accessibilityLabel="Bài trước">
                         <Ionicons name="play-back" size={28} color="#fff" />
                     </TouchableOpacity>
-                    <TouchableOpacity style={styles.mainPlayBtn} onPress={() => isMusicPlaying ? sendMusicControl('PAUSE') : sendMusicControl('PLAY')}>
+                    <TouchableOpacity disabled={!canControlMusic} style={[styles.mainPlayBtn, !canControlMusic && styles.disabledControl]} onPress={() => isMusicPlaying ? sendMusicControl('PAUSE') : sendMusicControl('PLAY')}>
                         <Ionicons name={isMusicPlaying ? "pause" : "play"} size={35} color="#fff" />
                     </TouchableOpacity>
-                    <TouchableOpacity style={styles.controlBtn} onPress={() => playNextSong()}>
+                    <TouchableOpacity disabled={!canControlMusic} style={[styles.controlBtn, !canControlMusic && styles.disabledControl]} onPress={() => playNextSong()}>
                         <Ionicons name="play-forward" size={28} color="#fff" />
                     </TouchableOpacity>
                 </View>
                 <View style={styles.musicOptions}>
                     <TouchableOpacity style={styles.musicOptionButton} onPress={() => seekMusic(musicPosition - 10)} accessibilityLabel="Lùi 10 giây"><Text style={styles.musicOptionText}>−10 giây</Text></TouchableOpacity>
-                    <TouchableOpacity style={[styles.musicOptionButton, musicLoop && styles.cameraActiveButton]} onPress={() => sendMusicControl('LOOP', null, null, { loop: !musicLoopRef.current })} accessibilityLabel="Lặp một bài" accessibilityState={{ selected: musicLoop }}>
+                    <TouchableOpacity disabled={!canControlMusic} style={[styles.musicOptionButton, musicLoop && styles.cameraActiveButton, !canControlMusic && styles.disabledControl]} onPress={() => sendMusicControl('LOOP', { loop: !musicLoopRef.current })} accessibilityLabel="Lặp một bài" accessibilityState={{ selected: musicLoop }}>
                         <Ionicons name="repeat" size={18} color="#fff" /><Text style={styles.musicOptionText}>{musicLoop ? 'Lặp một bài: Bật' : 'Lặp một bài: Tắt'}</Text>
                     </TouchableOpacity>
                     <TouchableOpacity style={styles.musicOptionButton} onPress={() => seekMusic(musicPosition + 10)} accessibilityLabel="Tiến 10 giây"><Text style={styles.musicOptionText}>+10 giây</Text></TouchableOpacity>
+                </View>
+                <View style={styles.musicOptions}>
+                    <TouchableOpacity disabled={!canControlMusic} style={[styles.musicOptionButton, !canControlMusic && styles.disabledControl]} onPress={() => sendMusicControl('SHUFFLE')} accessibilityLabel="Xáo trộn hàng đợi">
+                        <Ionicons name="shuffle" size={18} color="#fff" /><Text style={styles.musicOptionText}>Xáo trộn</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity disabled={!canControlMusic} style={[styles.musicOptionButton, musicRoom.repeatAll && styles.cameraActiveButton, !canControlMusic && styles.disabledControl]} onPress={() => sendMusicControl('REPEAT_ALL', { repeatAll: !musicRoom.repeatAll })} accessibilityState={{ selected: musicRoom.repeatAll }}>
+                        <Text style={styles.musicOptionText}>Lặp danh sách: {musicRoom.repeatAll ? 'Bật' : 'Tắt'}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity disabled={!canManageDj} style={[styles.musicOptionButton, musicRoom.djOnly && styles.cameraActiveButton, !canManageDj && styles.disabledControl]} onPress={() => sendMusicControl('DJ_MODE', { djOnly: !musicRoom.djOnly })} accessibilityState={{ selected: musicRoom.djOnly }}>
+                        <Text style={styles.musicOptionText}>{musicRoom.djOnly ? 'Chỉ DJ điều khiển' : 'Mọi người điều khiển'}</Text>
+                    </TouchableOpacity>
+                </View>
+                <Text style={styles.musicHint}>DJ: {members.find(member => String(member.id) === String(musicRoom.djId))?.username || 'Người điều khiển đầu tiên'}{!canControlMusic ? ' · Bạn đang ở chế độ nghe' : ''}</Text>
+                <View style={styles.musicOptions}>
+                    <TouchableOpacity style={styles.musicOptionButton} onPress={() => changeMusicVolume(musicVolume === 0 ? 1 : 0)} accessibilityLabel={musicVolume === 0 ? 'Bật nhạc trên máy của bạn' : 'Tắt nhạc trên máy của bạn'}>
+                        <Ionicons name={musicVolume === 0 ? 'volume-mute' : 'volume-high'} size={18} color="#fff" />
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.musicOptionButton} onPress={() => changeMusicVolume(musicVolume - 0.1)} accessibilityLabel="Giảm âm lượng nhạc"><Text style={styles.musicOptionText}>−</Text></TouchableOpacity>
+                    <Text style={styles.musicHint}>Âm lượng của bạn: {Math.round(musicVolume * 100)}%</Text>
+                    <TouchableOpacity style={styles.musicOptionButton} onPress={() => changeMusicVolume(musicVolume + 0.1)} accessibilityLabel="Tăng âm lượng nhạc"><Text style={styles.musicOptionText}>+</Text></TouchableOpacity>
                 </View>
             </View>
 
             <View style={styles.playlistSection}>
                 <View style={styles.playlistHeader}>
-                    <Text style={styles.playlistTitle}>{isUploading ? 'Đang tải nhạc...' : `Danh sách bài hát (${playlist.length})`}</Text>
+                    <Text style={styles.playlistTitle}>{isUploading ? 'Đang tải nhạc...' : `Hàng đợi (${playlist.length})`}</Text>
                     <View style={styles.headerActions}>
-                        <TouchableOpacity onPress={addMusicToChannel} style={styles.actionIcon}><Ionicons name="cloud-upload" size={24} color="#43b581" /></TouchableOpacity>
-                        <TouchableOpacity onPress={() => { setEditingMusic(null); setMusicTitle(''); setMusicLink(''); setMusicError(''); setLinkModalVisible(true); }} style={styles.actionIcon}><Ionicons name="link" size={24} color="#00b0f4" /></TouchableOpacity>
+                        <TouchableOpacity disabled={!canControlMusic} onPress={addMusicToChannel} style={[styles.actionIcon, !canControlMusic && styles.disabledControl]}><Ionicons name="cloud-upload" size={24} color="#43b581" /></TouchableOpacity>
+                        <TouchableOpacity disabled={!canControlMusic} onPress={() => { setEditingMusic(null); setMusicTitle(''); setMusicLink(''); setMusicError(''); setLinkModalVisible(true); }} style={styles.actionIcon}><Ionicons name="link" size={24} color="#00b0f4" /></TouchableOpacity>
                     </View>
                 </View>
                 <FlatList
                     data={playlist}
                     keyExtractor={(item) => item.id.toString()}
-                    renderItem={({ item }) => {
+                    renderItem={({ item, index }) => {
                         // Kiểm tra xem bài hát này có phải bài đang phát không
-                        const isCurrent = currentMusic.url === (item.url.startsWith('http') ? item.url : BASE_URL_IMG + item.url);
+                        const isCurrent = String(musicRoom.musicId) === String(item.id);
 
                         return (
                             <View style={styles.musicItemContainer}>
                                 <TouchableOpacity
+                                    disabled={!canControlMusic}
                                     style={[styles.musicItem, isCurrent && styles.activeMusicItem]}
                                     onPress={() => {
                                         if (isCurrent && isMusicPlaying) sendMusicControl('PAUSE');
-                                        else sendMusicControl('PLAY', item.url, item.title);
+                                        else sendMusicControl('PLAY', { musicId: item.id });
                                     }}
                                 >
                                     <View style={styles.musicIconBox}>
@@ -2049,7 +2128,13 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                                         </Text>
                                     </View>
 
-                                    <TouchableOpacity style={styles.deleteBtn} onPress={() => {
+                                    <TouchableOpacity disabled={!canControlMusic || index === 0} style={styles.deleteBtn} onPress={() => moveMusic(item.id, -1)} accessibilityLabel={'Đưa lên trước: ' + item.title}>
+                                        <Ionicons name="arrow-up" size={18} color={index === 0 ? '#72767d' : '#b6a7ff'} />
+                                    </TouchableOpacity>
+                                    <TouchableOpacity disabled={!canControlMusic || index === playlist.length - 1} style={styles.deleteBtn} onPress={() => moveMusic(item.id, 1)} accessibilityLabel={'Đưa xuống sau: ' + item.title}>
+                                        <Ionicons name="arrow-down" size={18} color={index === playlist.length - 1 ? '#72767d' : '#b6a7ff'} />
+                                    </TouchableOpacity>
+                                    <TouchableOpacity disabled={!canControlMusic} style={styles.deleteBtn} onPress={() => {
                                         setEditingMusic(item);
                                         setMusicTitle(item.title);
                                         setMusicLink(item.url);
@@ -2061,6 +2146,7 @@ export function VoiceChannelContent({ route, navigation, onLeave, embedded = fal
                                     {/* Nút xóa - Tách biệt rõ ràng */}
                                     <TouchableOpacity
                                         style={styles.deleteBtn}
+                                        disabled={!canControlMusic}
                                         onPress={() => handleDeleteMusic(item.id, item.title)}
                                     >
                                         <Ionicons name="trash-outline" size={20} color="#ed4245" />

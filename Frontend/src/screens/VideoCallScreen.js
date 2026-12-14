@@ -7,9 +7,45 @@ import { notify } from '../utils/notifications';
 
 // Web dùng WebRTC của trình duyệt; ứng dụng dùng module native.
 const isExpoGo = isRunningInExpoGo();
-const webrtc = Platform.OS === 'web' ? { mediaDevices: globalThis.navigator?.mediaDevices, RTCPeerConnection: globalThis.RTCPeerConnection, RTCIceCandidate: globalThis.RTCIceCandidate, RTCSessionDescription: globalThis.RTCSessionDescription } : isExpoGo ? {} : require('react-native-webrtc');
-const { mediaDevices, RTCPeerConnection, RTCIceCandidate, RTCSessionDescription, RTCView } = webrtc;
+const webrtc = Platform.OS === 'web' ? { mediaDevices: globalThis.navigator?.mediaDevices, RTCPeerConnection: globalThis.RTCPeerConnection, RTCIceCandidate: globalThis.RTCIceCandidate, RTCSessionDescription: globalThis.RTCSessionDescription, MediaStream: globalThis.MediaStream } : isExpoGo ? {} : require('react-native-webrtc');
+const { mediaDevices, RTCPeerConnection, RTCIceCandidate, RTCSessionDescription, MediaStream, RTCView } = webrtc;
 const InCallManager = Platform.OS === 'web' || isExpoGo ? null : require('react-native-incall-manager').default;
+
+function NativeCallVideo({ streamURL, style, mirror = false, zOrder = 0 }) {
+    const [ready, setReady] = useState(false);
+    const [bounds, setBounds] = useState({ width: 0, height: 0 });
+    const [attempt, setAttempt] = useState(0);
+    const receivedFrame = useRef(false);
+    useEffect(() => {
+        setReady(false);
+        setAttempt(0);
+        receivedFrame.current = false;
+        const timer = setTimeout(() => setReady(true), 250);
+        return () => clearTimeout(timer);
+    }, [streamURL]);
+    useEffect(() => {
+        if (!ready || !bounds.width || !bounds.height || attempt) return undefined;
+        const timer = setTimeout(() => {
+            if (!receivedFrame.current) setAttempt(1);
+        }, 1800);
+        return () => clearTimeout(timer);
+    }, [ready, bounds.width, bounds.height, attempt]);
+    return <View collapsable={false} pointerEvents="none" style={style} onLayout={event => {
+        const { width, height } = event.nativeEvent.layout;
+        setBounds(previous => previous.width === width && previous.height === height ? previous : { width, height });
+    }}>
+        {ready && bounds.width > 0 && bounds.height > 0 && <RTCView
+            key={`${streamURL}:${attempt}`} streamURL={streamURL} collapsable={false}
+            style={{ width: bounds.width, height: bounds.height }} objectFit="cover" mirror={mirror} zOrder={zOrder}
+            onDimensionsChange={event => {
+                if (event.nativeEvent.width > 0 && event.nativeEvent.height > 0) {
+                    if (!receivedFrame.current) console.info('[Gọi video] Renderer có frame:', { streamURL, ...event.nativeEvent });
+                    receivedFrame.current = true;
+                }
+            }}
+        />}
+    </View>;
+}
 
 function BrowserCallMedia({ stream, muted = false, mirror = false, audioOnly = false, style }) {
     const mediaRef = useRef(null);
@@ -33,6 +69,7 @@ export default function VideoCallScreen({ route, navigation }) {
     const audioOnly = callType === 'audio';
     const [localStream, setLocalStream] = useState(null);
     const [remoteStream, setRemoteStream] = useState(null);
+    const [remoteVideoRevision, setRemoteVideoRevision] = useState(0);
     const [isMicMuted, setIsMicMuted] = useState(false);
     const [isCameraOff, setIsCameraOff] = useState(audioOnly);
     const [isFrontCamera, setIsFrontCamera] = useState(true);
@@ -40,12 +77,14 @@ export default function VideoCallScreen({ route, navigation }) {
     const [callStatus, setCallStatus] = useState('Đang kết nối...');
 
     const localStreamRef = useRef(null);
+    const remoteStreamRef = useRef(null);
     const peerRef = useRef(null);
     const subscriptionRef = useRef(null);
     const pendingIceCandidates = useRef([]);
     const endedRef = useRef(false);
     const shouldSendEnd = useRef(true);
     const callTimerRef = useRef(null);
+    const videoStatsTimerRef = useRef(null);
     const mounted = useRef(true);
     const offerStarted = useRef(false);
     const signalQueue = useRef(Promise.resolve());
@@ -91,11 +130,53 @@ export default function VideoCallScreen({ route, navigation }) {
             if (event.candidate) sendSignal('ICE_CANDIDATE', { candidate: event.candidate.toJSON() });
         };
         peer.ontrack = event => {
-            const stream = event.streams?.[0];
-            if (stream && !endedRef.current && mounted.current) setRemoteStream(stream);
+            if (endedRef.current || !mounted.current) return;
+            if (Platform.OS !== 'web') {
+                // Native mediaStreamAddTrack only accepts application-created streams.
+                // Audio plays through the peer; give RTCView its own video stream.
+                if (event.track?.kind !== 'video') return;
+                const stream = remoteStreamRef.current || new MediaStream();
+                stream.getVideoTracks().forEach(track => {
+                    if (track.id !== event.track.id) stream.removeTrack(track);
+                });
+                if (!stream.getTracks().some(track => track.id === event.track.id)) stream.addTrack(event.track);
+                remoteStreamRef.current = stream;
+                setRemoteStream(stream);
+                setRemoteVideoRevision(value => value + 1);
+                console.info('[Gọi video] Nhận video native:', { trackId: event.track.id, streamURL: stream.toURL() });
+                return;
+            }
+            // Audio may arrive before video, and Unified Plan can omit streams.
+            // Keep all tracks together and reattach the native renderer when video arrives.
+            const stream = remoteStreamRef.current || event.streams?.[0] || new MediaStream();
+            const tracks = [...(event.streams?.[0]?.getTracks() || []), event.track].filter(Boolean);
+            tracks.forEach(track => {
+                if (!stream.getTracks().some(existing => existing.id === track.id)) stream.addTrack(track);
+            });
+            remoteStreamRef.current = stream;
+            setRemoteStream(stream);
+            if (event.track?.kind === 'video') setRemoteVideoRevision(value => value + 1);
         };
         peer.onconnectionstatechange = () => {
-            if (peer.connectionState === 'connected') setCallStatus('Đang gọi');
+            if (peer.connectionState === 'connected') {
+                setCallStatus('Đang gọi');
+                if (!audioOnly) {
+                    clearTimeout(videoStatsTimerRef.current);
+                    videoStatsTimerRef.current = setTimeout(async () => {
+                        if (endedRef.current || peerRef.current !== peer) return;
+                        try {
+                            const stats = await peer.getStats();
+                            const video = [...stats.values()].filter(report => (report.kind || report.mediaType) === 'video'
+                                && ['inbound-rtp', 'outbound-rtp'].includes(report.type)).map(report => ({
+                                direction: report.type, codec: stats.get(report.codecId)?.mimeType,
+                                bytesReceived: report.bytesReceived, framesReceived: report.framesReceived,
+                                framesDecoded: report.framesDecoded, framesSent: report.framesSent,
+                            }));
+                            console.info('[Gọi video] Video RTP:', { platform: Platform.OS, video });
+                        } catch (error) { console.info('[Gọi video] Không đọc được thống kê:', error.message); }
+                    }, 3000);
+                }
+            }
             if (peer.connectionState === 'failed') setCallStatus('Kết nối thất bại');
         };
         peerRef.current = peer;
@@ -168,10 +249,13 @@ export default function VideoCallScreen({ route, navigation }) {
     };
 
     const cleanupCall = () => {
+        clearTimeout(videoStatsTimerRef.current);
+        videoStatsTimerRef.current = null;
         if (callTimerRef.current) clearTimeout(callTimerRef.current);
         callTimerRef.current = null;
         try { subscriptionRef.current?.unsubscribe(); } catch (_) { }
         subscriptionRef.current = null;
+        if (Platform.OS !== 'web') remoteStreamRef.current?.release?.(false);
         if (peerRef.current) {
             peerRef.current.onicecandidate = null;
             peerRef.current.ontrack = null;
@@ -181,6 +265,7 @@ export default function VideoCallScreen({ route, navigation }) {
         }
         localStreamRef.current?.getTracks().forEach(track => track.stop());
         localStreamRef.current = null;
+        remoteStreamRef.current = null;
         if (mounted.current) { setLocalStream(null); setRemoteStream(null); }
         pendingIceCandidates.current = [];
         try { InCallManager?.stop(); } catch (_) { }
@@ -288,7 +373,7 @@ export default function VideoCallScreen({ route, navigation }) {
         <View style={styles.container}>
             <StatusBar barStyle="light-content" backgroundColor="#000" />
             {remoteStream && !audioOnly ? (
-                Platform.OS === 'web' ? <BrowserCallMedia stream={remoteStream} muted={!isSpeakerOn} style={styles.remoteVideo} /> : <RTCView streamURL={remoteStream.toURL()} style={styles.remoteVideo} objectFit="cover" />
+                Platform.OS === 'web' ? <BrowserCallMedia stream={remoteStream} muted={!isSpeakerOn} style={styles.remoteVideo} /> : <NativeCallVideo key={remoteVideoRevision} streamURL={remoteStream.toURL()} style={styles.remoteNativeVideo} zOrder={0} />
             ) : (
                 <View style={styles.waitingView}>
                     <Avatar uri={friendAvatarUrl} name={friendUsername} size={104} />
@@ -298,7 +383,7 @@ export default function VideoCallScreen({ route, navigation }) {
             )}
             {remoteStream && audioOnly && Platform.OS === 'web' && <BrowserCallMedia stream={remoteStream} audioOnly muted={!isSpeakerOn} style={styles.audioMedia} />}
             {localStream && !isCameraOff && !audioOnly && (
-                Platform.OS === 'web' ? <BrowserCallMedia stream={localStream} muted mirror style={styles.localVideo} /> : <RTCView streamURL={localStream.toURL()} style={styles.localVideo} objectFit="cover" mirror={isFrontCamera} />
+                Platform.OS === 'web' ? <BrowserCallMedia stream={localStream} muted mirror style={styles.localVideo} /> : <NativeCallVideo streamURL={localStream.toURL()} style={styles.localVideo} mirror={isFrontCamera} zOrder={1} />
             )}
             <View style={styles.topBar}>
                 <Text style={styles.topName}>{friendUsername}</Text>
@@ -330,6 +415,7 @@ const styles = StyleSheet.create({
     resumeAudio: { position: 'absolute', top: 0, alignSelf: 'center', backgroundColor: '#5865F2', borderRadius: 8, padding: 10 },
     container: { flex: 1, backgroundColor: '#202225' },
     remoteVideo: { ...StyleSheet.absoluteFillObject },
+    remoteNativeVideo: { flex: 1, width: '100%' },
     waitingView: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#2f3136' },
     friendName: { color: 'white', fontSize: 22, fontWeight: '700', marginTop: 18 },
     callStatus: { color: '#b9bbbe', fontSize: 15, marginTop: 8 },

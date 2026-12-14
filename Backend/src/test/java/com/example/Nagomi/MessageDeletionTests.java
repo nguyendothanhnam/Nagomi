@@ -26,6 +26,7 @@ class MessageDeletionTests {
         events = mock(SimpMessagingTemplate.class);
         ReflectionTestUtils.setField(controller, "msgRepo", repository);
         ReflectionTestUtils.setField(controller, "messagingTemplate", events);
+        ReflectionTestUtils.setField(controller, "inbox", mock(com.example.Nagomi.service.ChatInboxService.class));
         message = new PrivateMessage(); message.setId(10L); message.setSenderId(1L); message.setReceiverId(2L);
         when(repository.findById(10L)).thenReturn(Optional.of(message));
     }

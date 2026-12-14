@@ -76,11 +76,12 @@ export default function useChatWorkspace({ demo, params, navigation }) {
                 if (alive) setHistories(previous => ({ ...previous, [conversationId]: applyMessageEvent(previous[conversationId] || [], event) }));
             } catch { if (alive) setError('Không thể đọc tin nhắn nhận được.'); }
         };
-        const subscribe = connection => {
+        const subscribe = async connection => {
+            const token = await UserService.getToken();
             if (!alive) return;
             client.current = connection;
             setConnected(true);
-            subscription = connection.subscribe(isChannel ? `/topic/channel/${channelId}` : `/topic/private/${me.id}`, receive);
+            subscription = connection.subscribe(isChannel ? `/topic/channel/${channelId}` : `/topic/private/${me.id}`, receive, { Authorization: `Bearer ${token}` });
         };
         const existing = global.stompClient;
         if (existing?.connected) subscribe(existing);
@@ -104,7 +105,8 @@ export default function useChatWorkspace({ demo, params, navigation }) {
             const payload = active.isChannel
                 ? { content, type, replyToId, sender: { id: me.id }, channel: { id: active.channelId } }
                 : { content, type, replyToId, senderId: me.id, receiverId: active.id };
-            client.current.send(active.isChannel ? '/app/channel-message' : '/app/private-message', {}, JSON.stringify(payload));
+            const message = await UserService.sendChatMessage(active.isChannel ? 'CHANNEL' : 'PRIVATE', active.isChannel ? active.channelId : active.id, payload);
+            update(active.id, previous => applyMessageEvent(previous, message));
             return true;
         }
         const id = active.id;

@@ -1,5 +1,8 @@
 import { notify as showNotice } from '../utils/notifications';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
+import useChatInbox from '../hooks/useChatInbox';
+import UnreadBadge from '../components/UnreadBadge';
+import ChatInboxPanel from '../components/ChatInboxPanel';
 import {
     ActivityIndicator,
     Alert,
@@ -79,6 +82,8 @@ export default function MainLayout({ navigation, route }) {
     const { isLeavingServer, handleLeaveServer, handleDeleteServer } = useServerActions({ server: selectedServer, navigation, returnToMain: false });
     const [channels, setChannels] = useState([]);
     const [currentUser, setCurrentUser] = useState(null);
+    const inbox = useChatInbox(currentUser?.id);
+    const [inboxOpen, setInboxOpen] = useState(false);
     useEffect(() => {
         if (!currentUser?.id) return;
         let active = true;
@@ -832,6 +837,29 @@ export default function MainLayout({ navigation, route }) {
         });
     };
 
+    const openInboxChat = async item => {
+        if (!currentUser) return;
+        try {
+            navigation.navigate('Main');
+            if (item.type === 'CHANNEL') {
+                const channel = await UserService.getChatChannel(item.targetId);
+                const server = await UserService.getServerById(channel.serverId);
+                await handleSelectServer(server);
+                setSelectedChannel(channel);
+                if (!isWideLayout) navigation.navigate('Chat', { myId: currentUser.id, channelId: channel.id, channelName: channel.name, type: 'CHANNEL' });
+            } else {
+                const profile = await UserService.getProfileDetail(currentUser.id, item.targetId);
+                handleOpenDirectMessage({ id: item.targetId, username: profile.username || item.title || 'Thành viên', avatarUrl: profile.avatarUrl });
+            }
+            DeviceEventEmitter.emit('nagomi:chat-open-latest', { type: item.type, target: item.targetId });
+        } catch (_) { showNotice('Không thể mở', 'Cuộc trò chuyện không còn truy cập được.'); }
+    };
+    const onInboxNotice = useEffectEvent(item => openInboxChat(item));
+    useEffect(() => {
+        const listener = DeviceEventEmitter.addListener('nagomi:open-chat', item => onInboxNotice(item));
+        return () => listener.remove();
+    }, []);
+
     if (isLoading || !currentUser) {
         return (
             <View style={{ flex: 1, backgroundColor: '#202225', justifyContent: 'center', alignItems: 'center' }}>
@@ -877,6 +905,7 @@ export default function MainLayout({ navigation, route }) {
                     <TouchableOpacity key={channel.id} style={[styles.channelItem, isWideLayout && String(selectedChannel?.id) === String(channel.id) && styles.selectedChannelItem]} onPress={() => handleJoinChannel(channel)} accessibilityRole="button" accessibilityLabel={`Kênh chat ${channel.name}`} accessibilityState={{ selected: String(selectedChannel?.id) === String(channel.id) }}>
                         <Text style={styles.hash}>#</Text>
                         <Text style={[styles.channelName, isWideLayout && styles.sidebarChannelName]} numberOfLines={1}>{channel.name}</Text>
+                        <UnreadBadge count={inbox.get('CHANNEL', channel.id).unread} mentions={inbox.get('CHANNEL', channel.id).mentions} />
                     </TouchableOpacity>
                 ))}
                 {isWideLayout && !channelsLoading && !channelsError && !textChannels.length && <Text style={styles.channelEmptyText}>Chưa có kênh chat.</Text>}
@@ -926,12 +955,18 @@ export default function MainLayout({ navigation, route }) {
                     <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ alignItems: 'center' }}>
                         <TouchableOpacity onPress={handleShowFriends} style={[styles.serverBtn, selectedServer === null && styles.selectedServerBtn]}>
                             <Avatar name="Direct" size={48} style={{ backgroundColor: '#36393f' }} />
+                            <UnreadBadge count={inbox.dmTotal} floating />
+                        </TouchableOpacity>
+                        <TouchableOpacity style={styles.serverBtn} onPress={() => setInboxOpen(true)} accessibilityRole="button" accessibilityLabel="Mở tất cả tin chưa đọc">
+                            <Ionicons name="notifications-outline" size={26} color="#ddd" />
+                            <UnreadBadge count={inbox.items.reduce((sum, item) => sum + item.unread, 0)} floating />
                         </TouchableOpacity>
                         <View style={styles.divider} />
 
                         {servers.map(sv => (
-                            <TouchableOpacity key={sv.id} onPress={() => handleSelectServer(sv)} style={[styles.serverBtn, selectedServer?.id === sv.id && styles.selectedServerBtn]}>
+                            <TouchableOpacity key={sv.id} onPress={() => handleSelectServer(sv)} style={[styles.serverBtn, selectedServer?.id === sv.id && styles.selectedServerBtn]} accessibilityRole="button" accessibilityLabel={`Máy chủ ${sv.name}`}>
                                 <Avatar uri={sv.iconUrl} name={sv.name} size={48} />
+                                <UnreadBadge count={inbox.serverTotal(sv.id)} floating />
                             </TouchableOpacity>
                         ))}
 
@@ -1003,6 +1038,7 @@ export default function MainLayout({ navigation, route }) {
                                         <View style={[styles.directMessageStatus, { backgroundColor: friend.status === 'ONLINE' ? '#3ba55d' : '#72767d' }]} />
                                     </View>
                                     <Text style={styles.directMessageName} numberOfLines={1}>{friend.username || 'Không tên'}</Text>
+                                    <UnreadBadge count={inbox.get('PRIVATE', friend.id).unread} />
                                 </TouchableOpacity>
                             )}
                             ListEmptyComponent={directMessageData.isLoading
@@ -1021,6 +1057,7 @@ export default function MainLayout({ navigation, route }) {
                             <ChatContent
                                 key={`channel:${currentUser.id}:${selectedServer.id}:${selectedChannel.id}`}
                                 embedded
+                                readEnabled={!inboxOpen}
                                 navigation={navigation}
                                 onOpenServerInfo={() => navigation.navigate('ServerProfile', { server: selectedServer, currentUser })}
                                 membersVisible={membersVisible}
@@ -1065,6 +1102,7 @@ export default function MainLayout({ navigation, route }) {
                         <View nativeID="friends-panel" accessibilityLabel="Khu vực Bạn bè" style={[styles.friendsPanel, isWideLayout && directMessageTab !== 'friends' && styles.hiddenPanel]}>
                             <FriendList
                                 navigation={navigation}
+                                unreadCounts={Object.fromEntries(inbox.items.filter(item => item.type === 'PRIVATE').map(item => [String(item.targetId), item.unread]))}
                                 embedded={isWideLayout}
                                 onDataChange={isWideLayout ? setDirectMessageData : undefined}
                                 onOpenChat={isWideLayout ? handleOpenDirectMessage : undefined}
@@ -1074,6 +1112,7 @@ export default function MainLayout({ navigation, route }) {
                             <ChatContent
                                 key={`private:${currentUser.id}:${activeDirectMessage.id}`}
                                 embedded
+                                readEnabled={!inboxOpen}
                                 navigation={navigation}
                                 friendStatus={activeDirectMessage.status}
                                 route={{ params: {
@@ -1239,6 +1278,7 @@ export default function MainLayout({ navigation, route }) {
                 </View>
             </Modal>
 
+            <ChatInboxPanel open={inboxOpen} inbox={inbox} onClose={() => setInboxOpen(false)} onOpen={openInboxChat} />
         </SafeAreaView>
     );
 }

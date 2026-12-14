@@ -14,4 +14,10 @@ public class MusicControlRequest {
     private Long position;   // Vị trí (ms)
     private String sender;   // Người gửi lệnh
     private Boolean loop;
+    private Long musicId;
+    private Long revision;
+    private Long duration;
+    private Boolean djOnly;
+    private Boolean repeatAll;
+    private java.util.List<Long> queue;
 }

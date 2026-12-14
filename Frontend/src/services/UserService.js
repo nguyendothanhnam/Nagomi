@@ -6,6 +6,44 @@ import { createServerInviteLink } from '../utils/serverInviteLinks';
 
 
 const UserService = {
+    getMessagePage: async (type, target, params = {}) => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/${type}/${target}/messages`, {
+            params, headers: { Authorization: `Bearer ${token}` }, timeout: 15000,
+        })).data;
+    },
+    getMessageContext: async (type, target, messageId) => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/${type}/${target}/messages/${messageId}/context`, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 15000,
+        })).data;
+    },
+    sendChatMessage: async (type, target, message) => {
+        const token = await UserService.getToken();
+        return (await axios.post(`${BASE_URL}/chat/${type}/${target}/messages`, message, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 15000,
+        })).data;
+    },
+    getMentionMembers: async channelId => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/channels/${channelId}/members`, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        })).data;
+    },
+    getChatChannel: async channelId => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/channels/${channelId}`, { headers: { Authorization: `Bearer ${token}` }, timeout: 10000 })).data;
+    },
+    getChatInbox: async () => {
+        const token = await UserService.getToken();
+        return (await axios.get(`${BASE_URL}/chat/inbox`, { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 })).data;
+    },
+    markChatRead: async (type, target, messageId) => {
+        const token = await UserService.getToken();
+        return (await axios.put(`${BASE_URL}/chat/${type}/${target}/read`, { messageId }, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        })).data;
+    },
     searchUsers: async (myId, keyword) => {
         try {
             const token = await UserService.getToken();
@@ -493,6 +531,21 @@ const UserService = {
     },
 
     // Lấy danh sách nhạc đã lưu của kênh từ Database
+    getMusicState: async (channelId) => {
+        const token = await UserService.getToken();
+        const started = Date.now();
+        const response = await axios.get(`${BASE_URL}/channels/${channelId}/music/state`, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        });
+        return { state: response.data, clockOffset: response.data.serverTime - (started + Date.now()) / 2 };
+    },
+    controlMusic: async (channelId, command) => {
+        const token = await UserService.getToken();
+        const response = await axios.post(`${BASE_URL}/channels/${channelId}/music/control`, command, {
+            headers: { Authorization: `Bearer ${token}` }, timeout: 10000,
+        });
+        return response.data;
+    },
     getChannelPlaylist: async (channelId) => {
         try {
             const token = await UserService.getToken();
@@ -500,7 +553,7 @@ const UserService = {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
             return response.data;
-        } catch (error) { return []; }
+        } catch (error) { throw error; }
     },
 
     // Thêm bài hát mới vào Database của kênh
