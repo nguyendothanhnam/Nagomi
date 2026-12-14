@@ -7,6 +7,7 @@ import { ActivityIndicator, Alert, Platform, StyleSheet, Text, TextInput, Toucha
 import QRCode from 'react-native-qrcode-svg';
 import AuthScreenLayout from '../components/AuthScreenLayout';
 import { BASE_URL } from '../utils/constants';
+import { notify } from '../utils/notifications';
 
 export default function LoginScreen({ navigation }) {
     const [username, setUsername] = useState('');
@@ -17,11 +18,6 @@ export default function LoginScreen({ navigation }) {
     const [qrStatus, setQrStatus] = useState('LOADING');
     const isFocused = useIsFocused();
 
-    const notify = (title, message) => {
-        if (Platform.OS === 'web') window.alert(`${title}\n\n${message}`);
-        else Alert.alert(title, message);
-    };
-
     const saveLogin = async (user) => {
         await AsyncStorage.setItem('userToken', user.token);
         await AsyncStorage.setItem('userId', user.id.toString());
@@ -30,6 +26,7 @@ export default function LoginScreen({ navigation }) {
         if (user.avatarUrl) await AsyncStorage.setItem('avatarUrl', user.avatarUrl);
         else await AsyncStorage.removeItem('avatarUrl');
         navigation.replace('Main');
+        notify('Đăng nhập thành công', `Chào mừng ${user.username || 'bạn'} trở lại Nagomi!`, { type: 'success' });
     };
 
     const startQrSession = async () => {

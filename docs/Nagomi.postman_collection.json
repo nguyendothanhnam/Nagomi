@@ -1,0 +1,291 @@
+{
+  "info": {
+    "name": "Nagomi – REST API",
+    "description": "Request mẫu đối chiếu với controller Nagomi. Điền tài khoản thử và các ID có quyền truy cập; collection không chứa credentials thật.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080/api",
+      "type": "string"
+    },
+    {
+      "key": "username",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "password",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "userId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "type",
+      "value": "PRIVATE",
+      "type": "string"
+    },
+    {
+      "key": "targetId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "channelId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "messageId",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Tài khoản",
+      "item": [
+        {
+          "name": "Đăng ký",
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/auth/register",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"email\": \"your-email@example.com\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Đăng nhập",
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const data = pm.response.json();",
+                  "  if (data.token) { pm.collectionVariables.set(\"token\", data.token); pm.collectionVariables.set(\"userId\", String(data.id)); }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Chat",
+      "item": [
+        {
+          "name": "Lịch sử theo trang",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/chat/{{type}}/{{targetId}}/messages?limit=30"
+          }
+        },
+        {
+          "name": "Tìm kiếm",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/chat/{{type}}/{{targetId}}/messages?limit=30&q=hello"
+          }
+        },
+        {
+          "name": "Gửi tin nhắn",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/chat/{{type}}/{{targetId}}/messages",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"Xin chào\",\n  \"type\": \"TEXT\",\n  \"duration\": 0,\n  \"replyToId\": null\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Ngữ cảnh quanh tin",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/chat/{{type}}/{{targetId}}/messages/{{messageId}}/context"
+          }
+        },
+        {
+          "name": "Xác nhận đã đọc",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/chat/{{type}}/{{targetId}}/read",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messageId\": \"{{messageId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Hộp thư chưa đọc",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/chat/inbox"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Nhạc trong kênh",
+      "item": [
+        {
+          "name": "Thư viện nhạc",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/channels/{{channelId}}/music"
+          }
+        },
+        {
+          "name": "Snapshot nhạc",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/channels/{{channelId}}/music/state"
+          }
+        },
+        {
+          "name": "Yêu cầu đồng bộ nhạc",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/channels/{{channelId}}/music/control",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"REQUEST_SYNC\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Tài khoản phải tham gia kênh thoại. Các lệnh làm thay đổi phát nhạc cần revision và quyền phù hợp."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tệp và phòng thoại",
+      "item": [
+        {
+          "name": "Tải tệp",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/files/upload",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file"
+                }
+              ]
+            },
+            "description": "Chọn một file trước khi gửi; giới hạn cấu hình hiện tại 50 MB."
+          }
+        },
+        {
+          "name": "Trạng thái phòng thoại",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/channels/voice/status"
+          }
+        }
+      ]
+    }
+  ]
+}

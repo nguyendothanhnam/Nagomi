@@ -25,6 +25,8 @@ import java.util.function.Function;
 
 /** Synchronous adapter used by the existing REST controllers over Firestore. */
 public abstract class FirestoreRepository<T> {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(FirestoreRepository.class);
+    private static final java.util.Set<String> warnedIndexes = java.util.concurrent.ConcurrentHashMap.newKeySet();
     protected final Firestore firestore;
     protected final ObjectMapper mapper;
     private final String collectionName;
@@ -149,7 +151,49 @@ public abstract class FirestoreRepository<T> {
         for (T entity : entities) delete(entity);
     }
 
-    private T fromSnapshot(DocumentSnapshot snapshot) {
+    /** Update only touched fields; reaction and pin changes never overwrite message edits. */
+    public T patch(Long id, Map<String, Object> fields) {
+        var reference = firestore.collection(collectionName).document(id.toString());
+        return await(firestore.runTransaction(tx -> {
+            var snapshot = tx.get(reference).get();
+            if (!snapshot.exists()) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND);
+            tx.update(reference, fields);
+            Map<String, Object> updated = new java.util.HashMap<>(snapshot.getData()); updated.putAll(fields);
+            T value = mapper.convertValue(updated, modelType); idSetter.accept(value, id); return value;
+        }));
+    }
+
+    public T togglePin(Long id) {
+        var reference = firestore.collection(collectionName).document(id.toString());
+        return await(firestore.runTransaction(tx -> {
+            var snapshot = tx.get(reference).get();
+            if (!snapshot.exists()) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND);
+            boolean pinned = !Boolean.TRUE.equals(snapshot.getBoolean("pinned"));
+            tx.update(reference, "pinned", pinned);
+            Map<String, Object> updated = new java.util.HashMap<>(snapshot.getData()); updated.put("pinned", pinned);
+            T value = mapper.convertValue(updated, modelType); idSetter.accept(value, id); return value;
+        }));
+    }
+
+    public T toggleReaction(Long id, String emoji, Long userId) {
+        var reference = firestore.collection(collectionName).document(id.toString());
+        return await(firestore.runTransaction(tx -> {
+            var snapshot = tx.get(reference).get();
+            if (!snapshot.exists()) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND);
+            String raw = snapshot.getString("reactions");
+            Map<String, java.util.List<Long>> reactions = mapper.readValue(raw == null ? "{}" : raw,
+                    new TypeReference<Map<String, java.util.List<Long>>>() {});
+            java.util.List<Long> users = reactions.computeIfAbsent(emoji, key -> new ArrayList<>());
+            if (!users.remove(userId)) users.add(userId);
+            if (users.isEmpty()) reactions.remove(emoji);
+            String encoded = mapper.writeValueAsString(reactions);
+            tx.update(reference, "reactions", encoded);
+            Map<String, Object> updated = new java.util.HashMap<>(snapshot.getData()); updated.put("reactions", encoded);
+            T value = mapper.convertValue(updated, modelType); idSetter.accept(value, id); return value;
+        }));
+    }
+
+    protected T fromSnapshot(DocumentSnapshot snapshot) {
         T value = mapper.convertValue(snapshot.getData(), modelType);
         idSetter.accept(value, Long.valueOf(snapshot.getId()));
         return value;
@@ -174,6 +218,25 @@ public abstract class FirestoreRepository<T> {
             throw new IllegalStateException("Interrupted while accessing Firestore", e);
         } catch (ExecutionException e) {
             throw new IllegalStateException("Firestore request failed", e.getCause());
+        }
+    }
+
+    /** Keep conversations available while composite indexes are being provisioned. */
+    protected <R> R withIndexFallback(java.util.function.Supplier<R> indexed, java.util.function.Supplier<R> fallback) {
+        try {
+            return indexed.get();
+        } catch (RuntimeException error) {
+            boolean missingIndex = false;
+            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                if (io.grpc.Status.fromThrowable(cause).getCode() == io.grpc.Status.Code.FAILED_PRECONDITION
+                        && cause.getMessage() != null && cause.getMessage().contains("requires an index")) {
+                    missingIndex = true;
+                    break;
+                }
+            }
+            if (!missingIndex) throw error;
+            if (warnedIndexes.add(collectionName)) log.warn("Missing composite index for {}; using conversation-scoped reads. Deploy firestore.indexes.json for efficient pagination.", collectionName);
+            return fallback.get();
         }
     }
 }

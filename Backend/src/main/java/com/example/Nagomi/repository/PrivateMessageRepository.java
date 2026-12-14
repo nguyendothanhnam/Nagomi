@@ -11,6 +11,41 @@ import java.util.List;
 
 @Repository
 public class PrivateMessageRepository extends FirestoreRepository<PrivateMessage> {
+    private com.google.cloud.firestore.Query direction(Long sender, Long receiver) {
+        return firestore.collection("private_messages").whereEqualTo("senderId", sender).whereEqualTo("receiverId", receiver);
+    }
+
+    public List<PrivateMessage> page(Long userId, Long peerId, Long before, int limit) {
+        return withIndexFallback(() -> java.util.stream.Stream.of(direction(userId, peerId), direction(peerId, userId))
+                .flatMap(query -> await((before == null ? query : query.whereLessThan("id", before))
+                        .orderBy("id", com.google.cloud.firestore.Query.Direction.DESCENDING).limit(limit).get())
+                        .getDocuments().stream().map(this::fromSnapshot))
+                .collect(java.util.stream.Collectors.toMap(PrivateMessage::getId, m -> m, (a,b) -> a)).values().stream()
+                .sorted(Comparator.comparing(PrivateMessage::getId).reversed()).limit(limit).toList(),
+                () -> conversation(userId, peerId).stream().filter(m -> before == null || m.getId() < before)
+                        .sorted(Comparator.comparing(PrivateMessage::getId).reversed()).limit(limit).toList());
+    }
+
+    public List<PrivateMessage> newer(Long userId, Long peerId, Long after, int limit) {
+        return withIndexFallback(() -> java.util.stream.Stream.of(direction(userId, peerId), direction(peerId, userId))
+                .flatMap(query -> await(query.whereGreaterThan("id", after).orderBy("id").limit(limit).get())
+                        .getDocuments().stream().map(this::fromSnapshot))
+                .collect(java.util.stream.Collectors.toMap(PrivateMessage::getId, m -> m, (a,b) -> a)).values().stream()
+                .sorted(Comparator.comparing(PrivateMessage::getId)).limit(limit).toList(),
+                () -> conversation(userId, peerId).stream().filter(m -> m.getId() > after)
+                        .sorted(Comparator.comparing(PrivateMessage::getId)).limit(limit).toList());
+    }
+
+    public long unread(Long userId, Long peerId, long after) {
+        return withIndexFallback(() -> await(direction(peerId, userId).whereGreaterThan("id", after).count().get()).getCount(),
+                () -> await(direction(peerId, userId).get()).getDocuments().stream().map(this::fromSnapshot).filter(m -> m.getId() > after).count());
+    }
+
+    private List<PrivateMessage> conversation(Long userId, Long peerId) {
+        return java.util.stream.Stream.of(direction(userId, peerId), direction(peerId, userId))
+                .flatMap(query -> await(query.get()).getDocuments().stream().map(this::fromSnapshot))
+                .collect(java.util.stream.Collectors.toMap(PrivateMessage::getId, m -> m, (a,b) -> a)).values().stream().toList();
+    }
     public PrivateMessageRepository(Firestore firestore, ObjectMapper mapper) {
         super(firestore, mapper, "private_messages", PrivateMessage.class, PrivateMessage::getId, PrivateMessage::setId);
     }

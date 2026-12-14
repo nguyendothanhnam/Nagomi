@@ -13,3 +13,12 @@ node_modules/
 Frontend/node_modules/
 Backend/target/
 
+# Runtime uploads and local report-generation files
+Backend/uploads/
+reports/work/
+__pycache__/
+*.py[cod]
+
+# Microsoft Office lock files
+~$*
+

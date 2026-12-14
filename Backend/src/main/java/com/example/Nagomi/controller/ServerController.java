@@ -4,9 +4,11 @@ import com.example.Nagomi.dto.request.UpdateServerRequest;
 import com.example.Nagomi.model.*;
 import com.example.Nagomi.repository.*;
 import com.example.Nagomi.util.JwtUtils;
+import com.example.Nagomi.service.VoiceService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.ArrayList;
@@ -29,6 +31,8 @@ public class ServerController {
     @Autowired private ChannelRepository channelRepo;
     @Autowired private ServerMemberRepository memberRepo;
     @Autowired private ServerInvitationRepository invitationRepo;
+    @Autowired private VoiceService voiceService;
+    @Autowired private SimpMessagingTemplate messagingTemplate;
 
 
     @PutMapping("/{serverId}")
@@ -145,13 +149,38 @@ public class ServerController {
     // 2. Lấy danh sách Server của tôi (Bao gồm cả server mình tạo và được mời)
     @GetMapping("/my/{userId}")
     public List<Server> getMyServers(@PathVariable Long userId) {
-        return serverRepo.findAllByUserId(userId);
+        Map<Long, Optional<User>> users = new HashMap<>();
+        return serverRepo.findAllByUserId(userId).stream().map(server -> currentServerUsers(server, users)).toList();
     }
 
     // 3. Lấy thông tin chi tiết 1 Server
     @GetMapping("/{serverId}")
     public Server getServerDetail(@PathVariable Long serverId) {
-        return serverRepo.findById(serverId).orElse(null);
+        return serverRepo.findById(serverId).map(server -> currentServerUsers(server, new HashMap<>())).orElse(null);
+    }
+
+    // Quan hệ máy chủ lưu bản sao user; chỉ đọc hồ sơ/trạng thái hiện tại từ users.
+    private User currentUser(User snapshot, Map<Long, Optional<User>> users) {
+        if (snapshot == null || snapshot.getId() == null) return null;
+        return users.computeIfAbsent(snapshot.getId(), userRepo::findById).map(latest -> {
+            User user = new User();
+            user.setId(latest.getId());
+            user.setUsername(latest.getUsername());
+            user.setAvatarUrl(latest.getAvatarUrl());
+            user.setStatus(voiceService.isInVoiceChannel(latest.getId()) ? "ONLINE" : (latest.getStatus() == null ? "OFFLINE" : latest.getStatus()));
+            return user;
+        }).orElse(null);
+    }
+
+    private Server currentServerUsers(Server server, Map<Long, Optional<User>> users) {
+        server.setOwner(currentUser(server.getOwner(), users));
+        Set<User> members = new LinkedHashSet<>();
+        for (User snapshot : server.getMembers()) {
+            User user = currentUser(snapshot, users);
+            if (user != null) members.add(user);
+        }
+        server.setMembers(members);
+        return server;
     }
 
     // 4. Mời thành viên vào Server
@@ -193,8 +222,9 @@ public class ServerController {
     public ResponseEntity<?> getServerMembers(@PathVariable Long serverId) {
         if (!serverRepo.existsById(serverId)) return ResponseEntity.notFound().build();
         Map<Long, Map<String, Object>> uniqueMembers = new LinkedHashMap<>();
+        Map<Long, Optional<User>> users = new HashMap<>();
         for (ServerMember membership : memberRepo.findByServerId(serverId)) {
-            User user = membership.getUser();
+            User user = currentUser(membership.getUser(), users);
             if (user == null || user.getId() == null || uniqueMembers.containsKey(user.getId())) continue;
             Map<String, Object> member = new HashMap<>();
             member.put("id", user.getId());
@@ -202,6 +232,7 @@ public class ServerController {
             member.put("avatarUrl", user.getAvatarUrl());
             member.put("status", user.getStatus() == null ? "OFFLINE" : user.getStatus());
             member.put("role", membership.getRole() == null ? "MEMBER" : membership.getRole());
+            member.put("canCreateInviteLink", inviteLinkAllowed(membership));
             member.put("joinedAt", membership.getJoinedAt());
             uniqueMembers.put(user.getId(), member);
         }
@@ -234,7 +265,7 @@ public class ServerController {
                                                  @RequestHeader(value = "Authorization", required = false) String authorization) {
         Long actorId = JwtUtils.extractUserId(authorization);
         if (actorId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
-        if (!canInvite(serverId, actorId)) return ResponseEntity.status(403).body("Bạn không có quyền tạo mã mời.");
+        if (!canCreateInviteLink(serverId, actorId)) return ResponseEntity.status(403).body("Bạn chưa được cấp quyền tạo link mời.");
         Optional<Server> serverOpt = serverRepo.findById(serverId);
         if (serverOpt.isEmpty()) return ResponseEntity.badRequest().body("Server không tồn tại");
 
@@ -411,6 +442,53 @@ public class ServerController {
         if (server != null && server.getOwner().getId().equals(actorId)) return true;
         return memberRepo.findByServerId(serverId).stream().anyMatch(m -> m.getUser().getId().equals(actorId)
                 && ("OWNER".equals(m.getRole()) || "ADMIN".equals(m.getRole())));
+    }
+
+    @GetMapping("/{serverId}/permissions")
+    public ResponseEntity<?> getMyPermissions(@PathVariable Long serverId,
+            @RequestHeader(value = "Authorization", required = false) String authorization) {
+        Long actorId = JwtUtils.extractUserId(authorization);
+        if (actorId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
+        Server server = serverRepo.findById(serverId).orElse(null);
+        if (server == null) return ResponseEntity.notFound().build();
+        if (server.getOwner().getId().equals(actorId)) return ResponseEntity.ok(Map.of("canCreateInviteLink", true));
+        ServerMember member = memberRepo.findByServerId(serverId).stream()
+                .filter(m -> m.getUser() != null && actorId.equals(m.getUser().getId())).findFirst().orElse(null);
+        if (member == null) return ResponseEntity.status(403).body("Bạn không thuộc máy chủ này.");
+        return ResponseEntity.ok(Map.of("canCreateInviteLink", inviteLinkAllowed(member)));
+    }
+
+    @PutMapping("/{serverId}/members/{memberId}/invite-permission")
+    public ResponseEntity<?> updateInvitePermission(@PathVariable Long serverId, @PathVariable Long memberId,
+            @RequestParam boolean allowed,
+            @RequestHeader(value = "Authorization", required = false) String authorization) {
+        Long actorId = JwtUtils.extractUserId(authorization);
+        if (actorId == null) return ResponseEntity.status(401).body("Phiên đăng nhập không hợp lệ.");
+        Server server = serverRepo.findById(serverId).orElse(null);
+        if (server == null) return ResponseEntity.notFound().build();
+        if (!server.getOwner().getId().equals(actorId)) return ResponseEntity.status(403).body("Chỉ chủ nhóm được cấp quyền tạo link mời.");
+        if (server.getOwner().getId().equals(memberId)) return ResponseEntity.badRequest().body("Chủ nhóm luôn có quyền tạo link mời.");
+        ServerMember target = memberRepo.findByServerId(serverId).stream()
+                .filter(m -> m.getUser() != null && memberId.equals(m.getUser().getId())).findFirst().orElse(null);
+        if (target == null) return ResponseEntity.status(404).body("Không tìm thấy thành viên trong máy chủ này.");
+        target.setCanCreateInviteLink(allowed);
+        memberRepo.save(target);
+        Map<String, Object> result = Map.of("serverId", serverId, "userId", memberId, "canCreateInviteLink", allowed);
+        messagingTemplate.convertAndSend("/topic/server.permissions." + memberId, (Object) result);
+        return ResponseEntity.ok(result);
+    }
+
+    private boolean inviteLinkAllowed(ServerMember member) {
+        return member.getCanCreateInviteLink() != null ? Boolean.TRUE.equals(member.getCanCreateInviteLink())
+                : ("ADMIN".equals(member.getRole()) || "OWNER".equals(member.getRole()));
+    }
+
+    private boolean canCreateInviteLink(Long serverId, Long actorId) {
+        Server server = serverRepo.findById(serverId).orElse(null);
+        if (server == null) return false;
+        if (server.getOwner().getId().equals(actorId)) return true;
+        return memberRepo.findByServerId(serverId).stream().anyMatch(m -> m.getUser() != null
+                && actorId.equals(m.getUser().getId()) && inviteLinkAllowed(m));
     }
 
     private boolean canInvite(Long serverId, Long actorId) {

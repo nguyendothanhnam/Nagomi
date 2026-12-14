@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 import { useState } from 'react';
 import { ActivityIndicator, Alert, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -15,13 +16,13 @@ export default function ChangePasswordScreen({ navigation, route }) {
 
     const handleChangePassword = async () => {
         if (!oldPassword || !newPassword || !confirmPassword) {
-            return Alert.alert("Lỗi", "Vui lòng nhập đầy đủ các trường.");
+            return showNotice("Lỗi", "Vui lòng nhập đầy đủ các trường.");
         }
         if (newPassword !== confirmPassword) {
-            return Alert.alert("Lỗi", "Mật khẩu mới và Xác nhận mật khẩu mới không khớp.");
+            return showNotice("Lỗi", "Mật khẩu mới và Xác nhận mật khẩu mới không khớp.");
         }
         if (newPassword.length < 6) {
-            return Alert.alert("Lỗi", "Mật khẩu mới phải có ít nhất 6 ký tự.");
+            return showNotice("Lỗi", "Mật khẩu mới phải có ít nhất 6 ký tự.");
         }
 
         setLoading(true);
@@ -29,12 +30,8 @@ export default function ChangePasswordScreen({ navigation, route }) {
             // 1. Gọi API đổi mật khẩu
             const message = await UserService.changePassword(userId, oldPassword, newPassword);
 
-            Alert.alert("Thành công", message, [
-                {
-                    text: "Đóng",
-                    onPress: () => navigation.goBack()
-                }
-            ]);
+            showNotice('Đổi mật khẩu thành công', message);
+            navigation.goBack();
         } catch (error) {
             let errorMessage = "Đã xảy ra lỗi không xác định (Lỗi kết nối hoặc Server).";
             if (error.response && error.response.data) {
@@ -42,7 +39,7 @@ export default function ChangePasswordScreen({ navigation, route }) {
                 errorMessage = error.response.data;
             }
             // 2. HIỆN THỊ ALERT LÊN MÀN HÌNH
-            Alert.alert("Thất bại", errorMessage);
+            showNotice("Thất bại", errorMessage);
         } finally {
             setLoading(false);
             // Xóa dữ liệu sau khi thử đổi

@@ -9,27 +9,69 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import Avatar from '../components/Avatar';
 import UserService from '../services/UserService';
+import * as Clipboard from 'expo-clipboard';
+import { createFriendLink, parseFriendLink } from '../utils/friendLinks';
+import { notify } from '../utils/notifications';
 
 const TABS = [
     { id: 'search', label: 'Tìm kiếm' },
+    { id: 'link', label: 'Từ link' },
     { id: 'sent', label: 'Đã gửi' },
     { id: 'received', label: 'Chờ xác nhận' },
     { id: 'blocked', label: 'Bị chặn' },
 ];
 
-export default function AddFriendScreen({ navigation }) {
+export default function AddFriendScreen({ navigation, route }) {
     const [myId, setMyId] = useState(null);
     const [searchText, setSearchText] = useState('');
     const [results, setResults] = useState([]);
     const [requests, setRequests] = useState([]);
     const [activeTab, setActiveTab] = useState('search');
     const [loading, setLoading] = useState(false);
+    const [friendLink, setFriendLink] = useState('');
+    const [linkUser, setLinkUser] = useState(null);
+    const [linkError, setLinkError] = useState('');
+    const [linkBusy, setLinkBusy] = useState(false);
+    const [linkSent, setLinkSent] = useState(false);
+    const linkRequest = useRef(0);
     const isFocused = useIsFocused();
     const searchSequence = useRef(0);
 
     useEffect(() => {
         AsyncStorage.getItem('userId').then(setMyId).catch(console.error);
     }, []);
+    useEffect(() => {
+        if (route?.params?.friendLinkId) {
+            setActiveTab('link'); setFriendLink(createFriendLink(route.params.friendLinkId));
+        }
+    }, [route?.params?.friendLinkId]);
+    useEffect(() => () => { linkRequest.current++; }, []);
+    const loadFriendLink = async () => {
+        const id = parseFriendLink(friendLink);
+        const request = ++linkRequest.current;
+        setLinkUser(null); setLinkSent(false); setLinkError('');
+        if (!id) { setLinkError('Link không hợp lệ. Dùng link kết bạn Nagomi được chia sẻ từ mục này.'); return; }
+        if (String(id) === String(myId)) { setLinkError('Đây là link của bạn. Không thể tự kết bạn.'); return; }
+        setLinkBusy(true);
+        try {
+            const user = await UserService.getProfileDetail(myId, id);
+            if (request === linkRequest.current) setLinkUser(user);
+        } catch { if (request === linkRequest.current) setLinkError('Không tìm thấy người dùng hoặc không tải được hồ sơ.'); }
+        finally { if (request === linkRequest.current) setLinkBusy(false); }
+    };
+    const sendLinkRequest = async () => {
+        if (!linkUser || linkBusy || linkSent) return;
+        setLinkBusy(true); setLinkError('');
+        const request = ++linkRequest.current;
+        try {
+            const result = await UserService.addFriend(myId, linkUser.username);
+            if (request !== linkRequest.current) return;
+            const text = typeof result === 'string' ? result : 'Đã gửi lời mời kết bạn. Chờ người nhận xác nhận.';
+            if (/^(Không|Lỗi)/i.test(text)) { setLinkError(text); return; }
+            setLinkSent(true); notify('Kết bạn', text);
+        } catch { if (request === linkRequest.current) setLinkError('Không thể gửi lời mời. Vui lòng thử lại.'); }
+        finally { if (request === linkRequest.current) setLinkBusy(false); }
+    };
 
     const searchUsers = useCallback(async (text) => {
         const sequence = ++searchSequence.current;
@@ -85,11 +127,6 @@ export default function AddFriendScreen({ navigation }) {
             return;
         }
         if (myId) debouncedSearch(text);
-    };
-
-    const notify = (title, message) => {
-        if (Platform.OS === 'web') window.alert(`${title}\n\n${message}`);
-        else Alert.alert(title, message);
     };
 
     const handleSendRequest = async (target) => {
@@ -199,7 +236,19 @@ export default function AddFriendScreen({ navigation }) {
                 ))}
             </View>
 
-            {activeTab === 'search' ? (
+            {activeTab === 'link' ? <ScrollView contentContainerStyle={styles.searchContent} keyboardShouldPersistTaps="handled">
+                <View style={styles.searchCard}>
+                    <Text style={styles.eyebrow}>LINK KẾT BẠN CỦA BẠN</Text>
+                    <Text selectable style={styles.linkValue}>{myId ? createFriendLink(myId) : 'Đang tải...'}</Text>
+                    <TouchableOpacity style={styles.searchButton} disabled={!myId} onPress={async () => { try { await Clipboard.setStringAsync(createFriendLink(myId)); notify('Đã sao chép', 'Gửi link này cho bạn bè để họ gửi lời mời kết bạn.'); } catch { setLinkError('Không thể sao chép link. Bạn có thể chọn và sao chép đoạn link phía trên.'); } }} accessibilityRole="button" accessibilityLabel="Sao chép link kết bạn"><Text style={styles.searchButtonText}>Sao chép link của tôi</Text></TouchableOpacity>
+                    <Text style={[styles.eyebrow, { marginTop: 24 }]}>DÁN LINK CỦA BẠN BÈ</Text>
+                    <TextInput style={[styles.searchInput, styles.linkInput]} value={friendLink} onChangeText={text => { linkRequest.current++; setFriendLink(text); setLinkUser(null); setLinkError(''); setLinkSent(false); setLinkBusy(false); }} placeholder="https://.../?friend=123" placeholderTextColor="#81858e" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Link kết bạn" />
+                    <TouchableOpacity style={styles.searchButton} onPress={loadFriendLink} disabled={!myId || linkBusy} accessibilityRole="button" accessibilityLabel="Xem người dùng từ link"><Text style={styles.searchButtonText}>Xem người dùng</Text></TouchableOpacity>
+                    {!!linkError && <Text style={styles.linkError} accessibilityRole="alert">{linkError}</Text>}
+                    {linkBusy && <ActivityIndicator color="#8792ff" />}
+                    {linkUser && <View style={styles.userItem}><Avatar uri={linkUser.avatarUrl} name={linkUser.username} size={42} /><Text style={[styles.userName, { flex: 1, marginLeft: 12 }]}>{linkUser.username}</Text><TouchableOpacity style={styles.searchButton} onPress={sendLinkRequest} disabled={linkBusy || linkSent} accessibilityRole="button" accessibilityLabel="Gửi lời mời từ link"><Text style={styles.searchButtonText}>{linkSent ? 'Đã xử lý' : 'Kết bạn'}</Text></TouchableOpacity></View>}
+                </View>
+            </ScrollView> : activeTab === 'search' ? (
                 <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.searchContent}>
                     <View style={styles.searchCard}>
                         <Text style={styles.eyebrow}>TÌM KIẾM BẰNG TÊN ĐĂNG NHẬP</Text>
@@ -237,6 +286,7 @@ export default function AddFriendScreen({ navigation }) {
 }
 
 const styles = StyleSheet.create({
+    linkValue: { color: '#b7c6f5', fontSize: 14, lineHeight: 22, marginVertical: 12 }, linkInput: { backgroundColor: '#202225', padding: 12, borderRadius: 6, marginVertical: 12, minHeight: 44 }, linkError: { color: '#ff8589', marginVertical: 12 },
     container: { flex: 1, backgroundColor: '#202124' },
     pageHeader: { minHeight: 54, paddingHorizontal: 20, flexDirection: 'row', alignItems: 'center', borderBottomWidth: 1, borderBottomColor: '#151619' },
     backButton: { width: 34, height: 36, justifyContent: 'center', marginRight: 8 },
@@ -245,7 +295,7 @@ const styles = StyleSheet.create({
     pageTitle: { color: '#f4f4f5', fontSize: 18, fontWeight: '700', flex: 1 },
     headerActions: { flexDirection: 'row', alignItems: 'center', gap: 12 },
     headerIcon: { padding: 4 },
-    tabs: { flexDirection: 'row', paddingHorizontal: 24, borderBottomWidth: 1, borderBottomColor: '#36373c', gap: 4 },
+    tabs: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: '#36373c', gap: 4 },
     tab: { paddingHorizontal: 12, paddingVertical: 13, borderBottomWidth: 2, borderBottomColor: 'transparent' },
     activeTab: { borderBottomColor: '#a9d7dc' },
     tabText: { color: '#a3a5ad', fontSize: 13 },

@@ -1,3 +1,4 @@
+import { notify as showNotice } from '../utils/notifications';
 // src/components/MemberSelectionModal.js
 
 import { useEffect, useState } from 'react';
@@ -34,7 +35,7 @@ const MemberSelectionModal = ({ serverId, visible, onClose, onMemberInvited }) =
             setMyFriends(friendsNotJoined);
         } catch (e) {
             console.error("Lỗi tải danh sách mời:", e);
-            Alert.alert("Lỗi", "Không thể tải danh sách bạn bè.");
+            showNotice("Lỗi", "Không thể tải danh sách bạn bè.");
             setMyFriends([]);
         } finally {
             setIsLoading(false);
@@ -55,19 +56,19 @@ const MemberSelectionModal = ({ serverId, visible, onClose, onMemberInvited }) =
 
             const successMsg = `Đã gửi lời mời tới ${username}. Chờ họ xác nhận nhé!`;
             if (Platform.OS === 'web') {
-                alert(successMsg);
+                showNotice('Thông báo', successMsg);
             } else {
-                Alert.alert("Thông báo", successMsg);
+                showNotice("Thông báo", successMsg);
             }
             // Xóa người vừa mời khỏi danh sách tạm thời trên Modal 
             // (Vì lời mời đã ở trạng thái PENDING, không nên hiện nút mời tiếp)
             setMyFriends(prev => prev.filter(f => String(f.id) !== String(friendId)));
 
-            // Lưu ý: Không cần gọi onMemberInvited() vì danh sách thành viên 
-            // chính thức chưa thay đổi cho đến khi họ chấp nhận.
+            // Tải lại dữ liệu; người được mời vẫn cần chấp nhận trước khi thành thành viên.
+            await onMemberInvited?.();
         } catch (error) {
             const errorMessage = typeof error === 'string' ? error : (error.response?.data || "Mời thất bại.");
-            if (Platform.OS === 'web') alert(errorMessage); else Alert.alert("Thất bại", errorMessage);
+            if (Platform.OS === 'web') showNotice('Thông báo', errorMessage); else showNotice("Thất bại", errorMessage);
         } finally {
             setInvitingIds(prev => prev.filter(id => id !== friendId));
         }
@@ -110,7 +111,7 @@ const MemberSelectionModal = ({ serverId, visible, onClose, onMemberInvited }) =
                             data={myFriends}
                             keyExtractor={item => item.id.toString()}
                             renderItem={renderFriendRow}
-                            ListEmptyComponent={<Text style={styles.emptyText}>Tất cả bạn bè đã tham gia nhóm này.</Text>}
+                            ListEmptyComponent={<Text style={styles.emptyText}>Không có bạn bè phù hợp để mời.</Text>}
                             contentContainerStyle={{ flexGrow: 1 }}
                         />
                     )}

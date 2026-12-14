@@ -8,5 +8,6 @@ public class ChannelMusic {
     private Long channelId;
     private String title;
     private String url;
+    private Long durationMs;
     private String uploadedBy; // Username người gửi
 }
